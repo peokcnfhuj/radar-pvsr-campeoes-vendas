@@ -21,3 +21,4 @@ View your app in AI Studio: https://ai.studio/apps/c251160b-cbc4-4171-a5e4-3f64c
 
 
 Radar PVSR — Campeões de Vendas: publicação via integração Git com a Vercel.
+Deploy atualizado com nova chave Gemini configurada na Vercel.
