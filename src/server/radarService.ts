@@ -6,7 +6,7 @@ import {
   type CheapestListingItem,
   type CheapestSearchResponse,
   type GroundedSource,
-} from '../types/radar';
+} from '../types/radar.js';
 import {
   NOT_DISCLOSED,
   analyzeCheapestListings,
@@ -17,7 +17,7 @@ import {
   type RawBestsellerInput,
   type RawCheapestInput,
   validateStoreUrl,
-} from '../utils/radarLogic';
+} from '../utils/radarLogic.js';
 
 let cachedClient: GoogleGenAI | null = null;
 

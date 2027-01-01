@@ -4,7 +4,7 @@ import type {
   ConditionGroupSummary,
   GroundedSource,
   ItemCondition,
-} from '../types/radar';
+} from '../types/radar.js';
 
 export const NOT_DISCLOSED = 'não divulgado';
 
