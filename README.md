@@ -18,3 +18,6 @@ View your app in AI Studio: https://ai.studio/apps/c251160b-cbc4-4171-a5e4-3f64c
 2. Set the `GEMINI_API_KEY` in [.env.local](.env.local) to your Gemini API key
 3. Run the app:
    `npm run dev`
+
+
+Radar PVSR — Campeões de Vendas: publicação via integração Git com a Vercel.
