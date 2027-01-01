@@ -1,0 +1,84 @@
+@import "tailwindcss";
+
+@theme {
+  --font-display: "Playfair Display", Georgia, serif;
+  --font-sans: "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+
+  --color-obsidian: #07080A;
+  --color-surface: #0E1014;
+  --color-surface-raised: #14171D;
+  --color-silver: #E6E8EC;
+  --color-silver-muted: #9BA2B0;
+  --color-silver-dim: #6C7382;
+  --color-gold: #D4AF37;
+  --color-gold-bright: #E8C96A;
+  --color-gold-muted: #9C7E26;
+}
+
+@layer base {
+  html {
+    background-color: #07080A;
+    color: #E6E8EC;
+    font-family: var(--font-sans);
+    color-scheme: dark;
+    scroll-behavior: smooth;
+  }
+
+  body {
+    margin: 0;
+    min-height: 100vh;
+    background-color: #07080A;
+    color: #E6E8EC;
+    letter-spacing: 0.01em;
+    overflow-x: hidden;
+  }
+
+  h1, h2, h3 {
+    text-wrap: balance;
+  }
+}
+
+.font-display {
+  font-family: var(--font-display);
+}
+
+.font-mono-tabular {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+@keyframes pvsr-shimmer {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(100%);
+  }
+}
+
+.pvsr-scan-bar {
+  position: relative;
+  overflow: hidden;
+}
+
+.pvsr-scan-bar::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(90deg, transparent, rgba(212, 175, 55, 0.55), transparent);
+  animation: pvsr-shimmer 1.8s cubic-bezier(0.16, 1, 0.3, 1) infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pvsr-scan-bar::after {
+    animation: none;
+  }
+  html {
+    scroll-behavior: auto;
+  }
+}

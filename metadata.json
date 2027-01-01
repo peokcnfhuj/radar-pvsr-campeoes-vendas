@@ -1,0 +1,6 @@
+{
+  "name": "Radar PVSR — Campeões de Vendas",
+  "description": "Encontre os produtos que mais vendem no Mercado Livre e descubra o anúncio mais barato com comparação real de preços novos e usados.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
