@@ -23,7 +23,15 @@ async function startServer() {
   const ALLOWED_IMAGE_HOSTS = new Set([
     'image.zst.com.br',
     'http2.mlstatic.com',
+    'm.media-amazon.com',
+    'images-na.ssl-images-amazon.com',
   ]);
+
+  function isAllowedImageHost(hostname: string): boolean {
+    const lower = hostname.toLowerCase();
+    if (ALLOWED_IMAGE_HOSTS.has(lower)) return true;
+    return /^[a-z0-9-]+\.mlstatic\.com$/.test(lower);
+  }
 
   app.get('/api/health', (_req, res) => {
     res.json({ status: 'ok', service: 'radar-pvsr' });
@@ -48,7 +56,7 @@ async function startServer() {
       parsed.protocol !== 'https:' ||
       parsed.username ||
       parsed.password ||
-      !ALLOWED_IMAGE_HOSTS.has(parsed.hostname.toLowerCase())
+      !isAllowedImageHost(parsed.hostname)
     ) {
       res.status(403).end();
       return;

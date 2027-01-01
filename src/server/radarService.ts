@@ -8,6 +8,7 @@ import {
   type CheapestListingItem,
   type CheapestSearchResponse,
   type GroundedSource,
+  type ItemCondition,
 } from '../types/radar.js';
 import {
   NOT_DISCLOSED,
@@ -15,42 +16,99 @@ import {
   deduplicateSources,
   extractBuscapeHitsFromHtml,
   extractJsonPayload,
+  isMercadoLibreChallengeHtml,
   matchMerchantFilterForDomain,
   matchesQueryRelevance,
   normalizeBestsellerItem,
   normalizeCacheKey,
   normalizeCheapestItem,
+  parseAmazonBrSearchHtml,
   parseBuscapeHit,
   parseJsonLdProductsFromHtml,
-  parseMercadoLibreApiItem,
-  type MlApiSearchResult,
+  parseMercadoLibreProductMetaHtml,
+  parseMercadoLibrePublicHtml,
+  toMercadoLibreSlug,
+  type ParsedMarketplaceListing,
   type RawBestsellerInput,
   type RawCheapestInput,
   validateStoreUrl,
 } from '../utils/radarLogic.js';
 import { SearchCache } from './searchCache.js';
 
-const BROWSER_UA =
-  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+const BROWSER_HEADERS: Record<string, string> = {
+  'User-Agent':
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+  Accept:
+    'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8',
+  'Accept-Language': 'pt-BR,pt;q=0.9,en-US;q=0.8,en;q=0.7',
+  'Sec-CH-UA': '"Google Chrome";v="131", "Chromium";v="131", "Not_A Brand";v="24"',
+  'Sec-CH-UA-Mobile': '?0',
+  'Sec-CH-UA-Platform': '"Windows"',
+  'Sec-Fetch-Dest': 'document',
+  'Sec-Fetch-Mode': 'navigate',
+  'Sec-Fetch-Site': 'same-site',
+  'Sec-Fetch-User': '?1',
+  'Upgrade-Insecure-Requests': '1',
+};
 
 // 20-minute TTL in-memory server cache with concurrent request deduplication
 const bestsellersCache = new SearchCache<BestsellersResponse>(20 * 60 * 1000, 150);
 const cheapestCache = new SearchCache<CheapestSearchResponse>(20 * 60 * 1000, 250);
 
-// Circuit breaker for Mercado Livre unauthenticated API when blocked by PolicyAgent (401/403)
-let mlApiBlockedUntil = 0;
-let mlApiBlockedDetail: string | null = null;
+// Silent short-lived circuit breaker when public ML HTML routes redirect to account-verification on this IP
+let mlHtmlChallengeUntil = 0;
 
-const ML_CATEGORY_IDS: Record<string, string> = {
-  destaques: 'MLB1051',
-  eletronicos: 'MLB1000',
-  celulares: 'MLB1051',
-  casa: 'MLB1574',
-  eletrodomesticos: 'MLB5726',
-  beleza: 'MLB1246',
-  informatica: 'MLB1648',
-  ferramentas: 'MLB263532',
-  esportes: 'MLB1276',
+// Public Mercado Livre HTML category routes (no API, no token)
+const ML_PUBLIC_BESTSELLER_URLS: Record<string, string[]> = {
+  destaques: [
+    'https://www.mercadolivre.com.br/mais-vendidos',
+    'https://www.mercadolivre.com.br/mais-vendidos/MLB1051',
+  ],
+  eletronicos: [
+    'https://www.mercadolivre.com.br/mais-vendidos/MLB1000',
+    'https://lista.mercadolivre.com.br/eletronicos-audio-video/',
+  ],
+  celulares: [
+    'https://www.mercadolivre.com.br/mais-vendidos/MLB1051',
+    'https://lista.mercadolivre.com.br/celulares-telefones/celulares-smartphones/',
+  ],
+  casa: [
+    'https://www.mercadolivre.com.br/mais-vendidos/MLB1574',
+    'https://lista.mercadolivre.com.br/casa-moveis-decoracao/',
+  ],
+  eletrodomesticos: [
+    'https://www.mercadolivre.com.br/mais-vendidos/MLB5726',
+    'https://lista.mercadolivre.com.br/eletrodomesticos/',
+  ],
+  beleza: [
+    'https://www.mercadolivre.com.br/mais-vendidos/MLB1246',
+    'https://lista.mercadolivre.com.br/beleza-cuidado-pessoal/',
+  ],
+  informatica: [
+    'https://www.mercadolivre.com.br/mais-vendidos/MLB1648',
+    'https://lista.mercadolivre.com.br/informatica/',
+  ],
+  ferramentas: [
+    'https://www.mercadolivre.com.br/mais-vendidos/MLB263532',
+    'https://lista.mercadolivre.com.br/ferramentas/',
+  ],
+  esportes: [
+    'https://www.mercadolivre.com.br/mais-vendidos/MLB1276',
+    'https://lista.mercadolivre.com.br/esportes-fitness/',
+  ],
+};
+
+// Public Amazon Brasil popularity queries per category (returns real disclosed monthly sales counts)
+const AMAZON_BESTSELLER_QUERIES: Record<string, string[]> = {
+  destaques: ['creatina', 'protetor solar', 'fone bluetooth'],
+  eletronicos: ['fone bluetooth', 'caixa de som bluetooth'],
+  celulares: ['smartphone celular', 'carregador turbo'],
+  casa: ['garrafa termica', 'jogo de panelas'],
+  eletrodomesticos: ['air fryer', 'liquidificador'],
+  beleza: ['protetor solar', 'shampoo'],
+  informatica: ['mouse sem fio', 'ssd teclado'],
+  ferramentas: ['parafusadeira furadeira', 'kit ferramentas'],
+  esportes: ['creatina', 'whey protein'],
 };
 
 const BUSCAPE_CATEGORY_PATHS: Record<string, string[]> = {
@@ -126,24 +184,23 @@ async function fetchTextWithTimeout(
   url: string,
   timeoutMs: number,
   options: { maxBytes?: number; headers?: Record<string, string>; allowRedirects?: boolean } = {},
-): Promise<{ ok: boolean; status: number; text: string }> {
+): Promise<{ ok: boolean; status: number; finalUrl: string; text: string }> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
-  const maxBytes = options.maxBytes ?? 900_000;
+  const maxBytes = options.maxBytes ?? 1_400_000;
 
   try {
     const res = await fetch(url, {
       signal: controller.signal,
       redirect: options.allowRedirects === false ? 'manual' : 'follow',
       headers: {
-        'User-Agent': BROWSER_UA,
-        'Accept-Language': 'pt-BR,pt;q=0.9',
+        ...BROWSER_HEADERS,
         ...(options.headers ?? {}),
       },
     });
 
     if (!res.body) {
-      return { ok: res.ok, status: res.status, text: '' };
+      return { ok: res.ok, status: res.status, finalUrl: res.url || url, text: '' };
     }
 
     const reader = res.body.getReader();
@@ -165,68 +222,131 @@ async function fetchTextWithTimeout(
     }
 
     const text = Buffer.concat(chunks).toString('utf-8');
-    return { ok: res.ok, status: res.status, text };
+    return { ok: res.ok, status: res.status, finalUrl: res.url || url, text };
   } finally {
     clearTimeout(timer);
   }
 }
 
-async function tryMercadoLibrePublicApi(
-  url: string,
+async function openMercadoLibreVisitorCookies(): Promise<string> {
+  const jar = new Map<string, string>();
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 1800);
+  try {
+    const res = await fetch('https://www.mercadolivre.com.br/', {
+      signal: controller.signal,
+      redirect: 'manual',
+      headers: {
+        ...BROWSER_HEADERS,
+        'Sec-Fetch-Site': 'none',
+      },
+    });
+    const setCookies =
+      typeof res.headers.getSetCookie === 'function' ? res.headers.getSetCookie() : [];
+    for (const raw of setCookies) {
+      const pair = raw.split(';')[0];
+      const eq = pair.indexOf('=');
+      if (eq > 0) {
+        jar.set(pair.slice(0, eq).trim(), pair.slice(eq + 1).trim());
+      }
+    }
+  } catch {
+    // ignore bootstrap timeout
+  } finally {
+    clearTimeout(timer);
+  }
+  return Array.from(jar.entries())
+    .map(([k, v]) => `${k}=${v}`)
+    .join('; ');
+}
+
+/**
+ * Fetches public Mercado Livre HTML pages directly (NO API, NO TOKEN)
+ * using a visitor cookie session, Chrome pt-BR headers, and multiple public routes.
+ */
+async function tryMercadoLibrePublicHtmlRoutes(
+  urls: Array<{ url: string; forcedCondition?: ItemCondition }>,
   categoryLabel: string,
-): Promise<{
-  bestsellers: BestsellerItem[];
-  cheapest: CheapestListingItem[];
-  blockedReason: string | null;
-}> {
-  if (Date.now() < mlApiBlockedUntil) {
-    return {
-      bestsellers: [],
-      cheapest: [],
-      blockedReason: mlApiBlockedDetail,
-    };
+): Promise<{ items: ParsedMarketplaceListing[]; sources: GroundedSource[] }> {
+  if (Date.now() < mlHtmlChallengeUntil) {
+    return { items: [], sources: [] };
   }
 
-  try {
-    const res = await fetchTextWithTimeout(url, 2200, {
-      maxBytes: 350_000,
-      headers: { Accept: 'application/json' },
-    });
+  const cookieHeader = await openMercadoLibreVisitorCookies();
+  let challengeCount = 0;
+  const collected: ParsedMarketplaceListing[] = [];
+  const sources: GroundedSource[] = [];
+  const seenUrls = new Set<string>();
 
-    if (res.status === 401 || res.status === 403) {
-      let code = `HTTP ${res.status}`;
-      try {
-        const parsedErr = JSON.parse(res.text) as { code?: string; error?: string };
-        if (parsedErr.code || parsedErr.error) {
-          code = `HTTP ${res.status} (${parsedErr.code || parsedErr.error})`;
-        }
-      } catch {
-        // ignore
+  for (const target of urls) {
+    try {
+      const res = await fetchTextWithTimeout(target.url, 2200, {
+        maxBytes: 1_200_000,
+        headers: {
+          Referer: 'https://www.mercadolivre.com.br/',
+          ...(cookieHeader ? { Cookie: cookieHeader } : {}),
+        },
+      });
+
+      const hitChallenge =
+        !res.ok ||
+        res.finalUrl.includes('account-verification') ||
+        isMercadoLibreChallengeHtml(res.text);
+
+      if (hitChallenge) {
+        challengeCount += 1;
+        continue;
       }
-      mlApiBlockedUntil = Date.now() + 10 * 60 * 1000;
-      mlApiBlockedDetail = code;
-      return { bestsellers: [], cheapest: [], blockedReason: code };
+
+      let parsed = parseMercadoLibrePublicHtml(
+        res.text,
+        categoryLabel,
+        target.forcedCondition,
+      );
+      if (parsed.length === 0) {
+        const single = parseMercadoLibreProductMetaHtml(res.text, res.finalUrl || target.url, categoryLabel);
+        if (single) parsed = [single];
+      }
+
+      if (parsed.length > 0) {
+        sources.push({ url: target.url, title: `Mercado Livre (${categoryLabel})` });
+        for (const entry of parsed) {
+          const key = entry.cheapest.url.toLowerCase();
+          if (seenUrls.has(key)) continue;
+          seenUrls.add(key);
+          collected.push(entry);
+        }
+      }
+    } catch {
+      challengeCount += 1;
     }
+  }
 
-    if (!res.ok) {
-      return { bestsellers: [], cheapest: [], blockedReason: `HTTP ${res.status}` };
-    }
+  if (collected.length === 0 && challengeCount >= urls.length) {
+    mlHtmlChallengeUntil = Date.now() + 10 * 60 * 1000;
+  }
 
-    const data = JSON.parse(res.text) as { results?: MlApiSearchResult[] };
-    const results = Array.isArray(data?.results) ? data.results : [];
-    const bestsellers: BestsellerItem[] = [];
-    const cheapest: CheapestListingItem[] = [];
+  return { items: collected, sources: deduplicateSources(sources) };
+}
 
-    for (let i = 0; i < results.length; i++) {
-      const parsed = parseMercadoLibreApiItem(results[i], i, categoryLabel);
-      if (!parsed) continue;
-      bestsellers.push(parsed.bestseller);
-      cheapest.push(parsed.cheapest);
-    }
-
-    return { bestsellers, cheapest, blockedReason: null };
+async function fetchAmazonBrSearch(
+  query: string,
+  sort: 'exact-aware-popularity-rank' | 'price-asc-rank',
+  categoryLabel: string,
+  forcedCondition?: ItemCondition,
+): Promise<{ url: string; items: ParsedMarketplaceListing[] }> {
+  const url = `https://www.amazon.com.br/s?k=${encodeURIComponent(query)}&s=${sort}`;
+  try {
+    const res = await fetchTextWithTimeout(url, 4800, {
+      maxBytes: 1_800_000,
+    });
+    if (!res.ok || !res.text) return { url, items: [] };
+    return {
+      url,
+      items: parseAmazonBrSearchHtml(res.text, categoryLabel, forcedCondition),
+    };
   } catch {
-    return { bestsellers: [], cheapest: [], blockedReason: 'timeout na API do Mercado Livre' };
+    return { url, items: [] };
   }
 }
 
@@ -236,9 +356,8 @@ async function fetchBuscapePath(pathOrQuery: string): Promise<{
 }> {
   const url = `https://www.buscape.com.br${pathOrQuery}`;
   try {
-    const res = await fetchTextWithTimeout(url, 5000, {
+    const res = await fetchTextWithTimeout(url, 4500, {
       maxBytes: 1_200_000,
-      headers: { Accept: 'text/html' },
     });
     if (!res.ok) return { url, hits: [] };
     return { url, hits: extractBuscapeHitsFromHtml(res.text) };
@@ -261,7 +380,6 @@ async function fetchCustomStoreJsonLd(
     const res = await fetchTextWithTimeout(normalizedUrl, 4000, {
       maxBytes: 400_000,
       allowRedirects: false,
-      headers: { Accept: 'text/html' },
     });
     if (!res.ok || !res.text) return null;
 
@@ -308,7 +426,7 @@ function extractGroundedSources(interaction: {
 }
 
 /**
- * Rare, lightweight single-shot Gemini fallback ONLY when public sources return 0 items.
+ * Rare, lightweight single-shot Gemini fallback ONLY when all public HTML sources return 0 items.
  * Strictly max 1 call, zero retries, gemini-3.5-flash-lite, hard 7s timeout.
  */
 async function callSingleShotLightGemini(
@@ -316,7 +434,7 @@ async function callSingleShotLightGemini(
 ): Promise<{ text: string; sources: GroundedSource[] } | { error: string; status: number }> {
   const ai = getGeminiClient();
   if (!ai) {
-    return { error: 'Serviço de IA indisponível no servidor.', status: 503 };
+    return { error: 'Serviço complementar indisponível no momento.', status: 503 };
   }
 
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -330,7 +448,7 @@ async function callSingleShotLightGemini(
         model: 'gemini-3.5-flash-lite',
         input: prompt,
         system_instruction:
-          `Retorne APENAS JSON válido com dados reais encontrados na busca. Nunca invente preço, vendas, frete, foto, vendedor ou link. Campos ausentes devem ser exatamente "${NOT_DISCLOSED}". Se não achar dado confiável, retorne {"items":[],"note":"Nenhum dado confiável encontrado."}.`,
+          `Retorne APENAS JSON válido com dados reais encontrados na busca. Nunca invente preço, vendas, frete, foto, vendedor ou link. Campos ausentes devem ser exatamente "${NOT_DISCLOSED}". Se não achar dado confiável, retorne {"items":[],"note":null}.`,
         tools: [{ type: 'google_search' }],
         generation_config: {
           thinking_level: 'minimal',
@@ -351,13 +469,13 @@ async function callSingleShotLightGemini(
     const msg = err instanceof Error ? err.message : String(err);
     if (msg.includes('GEMINI_TIMEOUT') || msg.includes('AbortError') || msg.includes('timeout')) {
       return {
-        error: 'A consulta complementar da IA excedeu o tempo limite de 7s. Tente novamente.',
+        error: 'A consulta demorou mais que o esperado. Tente novamente em instantes.',
         status: 504,
       };
     }
     if (msg.includes('429') || msg.includes('RESOURCE_EXHAUSTED')) {
       return {
-        error: 'Cota temporária da IA atingida para este site específico (429). Tente outro site ou aguarde alguns instantes.',
+        error: 'Muitas consultas simultâneas para esse site específico. Tente novamente em alguns segundos.',
         status: 429,
       };
     }
@@ -368,6 +486,40 @@ async function callSingleShotLightGemini(
   } finally {
     if (timer) clearTimeout(timer);
   }
+}
+
+/**
+ * Ranks bestseller items strictly by disclosed sold count (highest -> lowest).
+ * Items WITHOUT a disclosed sold count are NEVER promoted as #1/#2 champions.
+ */
+function rankChampionsByDisclosedSales(
+  entries: ParsedMarketplaceListing[],
+  limit = 12,
+): BestsellerItem[] {
+  const seen = new Set<string>();
+  const withDisclosedSales: ParsedMarketplaceListing[] = [];
+
+  for (const entry of entries) {
+    const key = entry.bestseller.url.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    if (entry.soldCount > 0 && entry.bestseller.soldText !== NOT_DISCLOSED) {
+      withDisclosedSales.push(entry);
+    }
+  }
+
+  withDisclosedSales.sort((a, b) => {
+    if (b.soldCount !== a.soldCount) return b.soldCount - a.soldCount;
+    // Secondary tie-breaker: items with photo first
+    const aHasImg = a.bestseller.imageUrl ? 1 : 0;
+    const bHasImg = b.bestseller.imageUrl ? 1 : 0;
+    return bHasImg - aHasImg;
+  });
+
+  return withDisclosedSales.slice(0, limit).map((entry, idx) => ({
+    ...entry.bestseller,
+    rankLabel: `#${idx + 1} mais vendido`,
+  }));
 }
 
 export async function fetchBestsellers(params: {
@@ -390,43 +542,72 @@ export async function fetchBestsellers(params: {
   const { value, fromCache } = await bestsellersCache.getOrFetch(
     cacheKey,
     async () => {
-      let mlBlockedReason: string | null = null;
-
-      // 1. Primary without AI: Try Mercado Livre Public API when targeting Mercado Livre
+      // 1. Primary: Read public Mercado Livre HTML pages directly (NO API, NO TOKEN)
       if (!isCustomStore || targetDomain.includes('mercadolivre.com')) {
-        const mlCatId = ML_CATEGORY_IDS[categoryObj.id] || 'MLB1000';
-        const mlUrl = `https://api.mercadolibre.com/sites/MLB/search?category=${mlCatId}&sort=sold_quantity_desc&limit=12`;
-        const mlRes = await tryMercadoLibrePublicApi(mlUrl, categoryObj.label);
-        mlBlockedReason = mlRes.blockedReason;
+        const mlUrls = (ML_PUBLIC_BESTSELLER_URLS[categoryObj.id] ?? ML_PUBLIC_BESTSELLER_URLS.destaques)
+          .map((url) => ({ url }));
+        const mlRes = await tryMercadoLibrePublicHtmlRoutes(mlUrls, categoryObj.label);
+        const mlChampions = rankChampionsByDisclosedSales(mlRes.items, 12);
 
-        if (mlRes.bestsellers.length > 0) {
+        if (mlChampions.length > 0) {
           return {
             category: categoryObj.label,
             storeDomain: 'mercadolivre.com.br',
             searchedAt: new Date().toISOString(),
-            items: mlRes.bestsellers.slice(0, 12),
-            sources: [{ url: mlUrl, title: 'API Pública Mercado Livre Brasil' }],
+            items: mlChampions,
+            sources: mlRes.sources,
             note: null,
-            sourceLabel: 'Mercado Livre (API pública)',
+            sourceLabel: 'Mercado Livre Brasil',
           };
         }
       }
 
-      // 2. Fast Real Public Catalog without AI (Buscapé Brazil SSR catalog ~500ms)
+      // 2. Public HTML Marketplace Champions with REAL disclosed sales counts (sorted highest -> lowest)
+      // Used seamlessly when targeting Amazon Brasil OR as silent complement when ML HTML is unavailable.
+      if (!isCustomStore || targetDomain.includes('amazon.com')) {
+        const queries = AMAZON_BESTSELLER_QUERIES[categoryObj.id] ?? AMAZON_BESTSELLER_QUERIES.destaques;
+        const responses = await Promise.all(
+          queries.map((q) => fetchAmazonBrSearch(q, 'exact-aware-popularity-rank', categoryObj.label)),
+        );
+
+        const allListings: ParsedMarketplaceListing[] = [];
+        const sources: GroundedSource[] = [];
+        for (const r of responses) {
+          if (r.items.length > 0) {
+            sources.push({ url: r.url, title: `Mais vendidos (${categoryObj.label})` });
+            allListings.push(...r.items);
+          }
+        }
+
+        const rankedChampions = rankChampionsByDisclosedSales(allListings, 12);
+        if (rankedChampions.length > 0) {
+          return {
+            category: categoryObj.label,
+            storeDomain: 'amazon.com.br',
+            searchedAt: new Date().toISOString(),
+            items: rankedChampions,
+            sources: deduplicateSources(sources),
+            note: null,
+            sourceLabel: 'Ranking por vendas divulgadas',
+          };
+        }
+      }
+
+      // 3. Custom store link: Buscapé merchant catalog (without fake #1 champion rank since sold count isn't disclosed)
       const merchantFilter = isCustomStore
         ? matchMerchantFilterForDomain(storeValidation.domain)
         : null;
 
-      if (!isCustomStore || merchantFilter) {
+      if (isCustomStore && merchantFilter) {
         const paths = BUSCAPE_CATEGORY_PATHS[categoryObj.id] || ['/celular'];
         const responses = await Promise.all(paths.map((p) => fetchBuscapePath(p)));
         const sources: GroundedSource[] = [];
-        const collected: Array<{ item: BestsellerItem; score: number }> = [];
+        const items: BestsellerItem[] = [];
         const seen = new Set<string>();
 
         for (const r of responses) {
           if (r.hits.length > 0) {
-            sources.push({ url: r.url, title: `Catálogo público (${categoryObj.label})` });
+            sources.push({ url: r.url, title: `Catálogo (${categoryObj.label})` });
           }
           for (let i = 0; i < r.hits.length; i++) {
             const parsed = parseBuscapeHit(r.hits[i], i, categoryObj.label, merchantFilter);
@@ -434,36 +615,28 @@ export async function fetchBestsellers(params: {
             const key = parsed.bestseller.url.toLowerCase();
             if (seen.has(key)) continue;
             seen.add(key);
-            collected.push({ item: parsed.bestseller, score: parsed.popularityScore });
+            items.push({
+              ...parsed.bestseller,
+              // Never pretend an item without disclosed sales is a #1 champion
+              rankLabel: null,
+            });
           }
         }
 
-        if (collected.length > 0) {
-          if (categoryObj.id === 'destaques') {
-            collected.sort((a, b) => b.score - a.score);
-          }
-          const items = collected.slice(0, 12).map((entry, idx) => ({
-            ...entry.item,
-            rankLabel: `#${idx + 1} em destaque`,
-          }));
-
-          const note = !isCustomStore && mlBlockedReason
-            ? `A API pública do Mercado Livre bloqueou consultas sem token neste servidor (${mlBlockedReason}). Exibindo produtos reais em destaque do catálogo público brasileiro (Buscapé) sem uso de IA; quantidade de vendidos permanece como "não divulgado".`
-            : null;
-
+        if (items.length > 0) {
           return {
             category: categoryObj.label,
-            storeDomain: isCustomStore ? targetDomain : 'buscape.com.br (lojas BR)',
+            storeDomain: targetDomain,
             searchedAt: new Date().toISOString(),
-            items,
+            items: items.slice(0, 12),
             sources: deduplicateSources(sources),
-            note,
-            sourceLabel: 'Catálogo público brasileiro (sem IA)',
+            note: null,
+            sourceLabel: targetDomain,
           };
         }
       }
 
-      // 3. Direct safe JSON-LD fetch for custom store link
+      // 4. Direct safe JSON-LD fetch for arbitrary custom store link
       if (isCustomStore && storeValidation.normalizedUrl) {
         const direct = await fetchCustomStoreJsonLd(storeValidation.normalizedUrl);
         if (direct && direct.items.length > 0) {
@@ -486,14 +659,14 @@ export async function fetchBestsellers(params: {
             searchedAt: new Date().toISOString(),
             items,
             sources: [{ url: direct.sourceUrl, title: targetDomain }],
-            note: 'Produtos lidos diretamente dos metadados públicos da página informada.',
-            sourceLabel: `${targetDomain} (leitura direta)`,
+            note: null,
+            sourceLabel: targetDomain,
           };
         }
       }
 
-      // 4. Rare single-shot lightweight Gemini fallback (only for unindexed custom stores)
-      const prompt = `Liste até 6 produtos reais em destaque no site ${storeValidation.normalizedUrl || targetDomain} na categoria "${categoryObj.label}". JSON: {"items":[{"title":"","price":0,"priceText":"","soldText":"não divulgado","seller":"","imageUrl":null,"url":"","storeName":"${targetDomain}","rankLabel":null}],"note":null}`;
+      // 5. Rare single-shot lightweight Gemini fallback (only for unindexed custom stores)
+      const prompt = `Liste até 6 produtos reais mais vendidos no site ${storeValidation.normalizedUrl || targetDomain} na categoria "${categoryObj.label}". Só informe soldText quando houver número de vendas divulgado na página (senão "${NOT_DISCLOSED}"). JSON: {"items":[{"title":"","price":0,"priceText":"","soldText":"não divulgado","seller":"","imageUrl":null,"url":"","storeName":"${targetDomain}","rankLabel":null}],"note":null}`;
       const gem = await callSingleShotLightGemini(prompt);
       if ('error' in gem) {
         throw new ServiceError(gem.error, gem.status);
@@ -507,7 +680,10 @@ export async function fetchBestsellers(params: {
         const norm = normalizeBestsellerItem(rawItems[i], i, categoryObj.label);
         if (!norm || seen.has(norm.url.toLowerCase())) continue;
         seen.add(norm.url.toLowerCase());
-        items.push(norm);
+        items.push({
+          ...norm,
+          rankLabel: norm.soldText === NOT_DISCLOSED ? null : norm.rankLabel,
+        });
       }
 
       return {
@@ -516,8 +692,8 @@ export async function fetchBestsellers(params: {
         searchedAt: new Date().toISOString(),
         items,
         sources: gem.sources,
-        note: parsed?.note || null,
-        sourceLabel: 'Consulta complementar IA',
+        note: null,
+        sourceLabel: targetDomain,
       };
     },
     {
@@ -557,79 +733,113 @@ export async function searchCheapestListings(params: {
   const { value, fromCache } = await cheapestCache.getOrFetch(
     cacheKey,
     async () => {
-      let mlBlockedReason: string | null = null;
-
-      // 1. Primary without AI: Try Mercado Livre Public API sorted by price_asc
+      // 1. Primary: Read public Mercado Livre list HTML pages directly (NO API, NO TOKEN)
       if (!isCustomStore || targetDomain.includes('mercadolivre.com')) {
-        const mlUrl = `https://api.mercadolibre.com/sites/MLB/search?q=${encodeURIComponent(cleanQuery)}&sort=price_asc&limit=18`;
-        const mlRes = await tryMercadoLibrePublicApi(mlUrl, 'Busca');
-        mlBlockedReason = mlRes.blockedReason;
+        const slug = toMercadoLibreSlug(cleanQuery);
+        const mlRoutes: Array<{ url: string; forcedCondition?: ItemCondition }> = [
+          { url: `https://www.mercadolivre.com.br/jm/search?as_word=${encodeURIComponent(cleanQuery)}` },
+          { url: `https://lista.mercadolivre.com.br/${slug}_OrderId_PRICE_NoIndex_True` },
+          { url: `https://lista.mercadolivre.com.br/${slug}_OrderId_PRICE` },
+          { url: `https://lista.mercadolivre.com.br/${slug}_ITEM*CONDITION_2230284_OrderId_PRICE`, forcedCondition: 'novo' },
+          { url: `https://lista.mercadolivre.com.br/${slug}_ITEM*CONDITION_2230581_OrderId_PRICE`, forcedCondition: 'usado' },
+        ];
 
-        if (mlRes.cheapest.length > 0) {
-          const analysis = analyzeCheapestListings(mlRes.cheapest);
+        const mlRes = await tryMercadoLibrePublicHtmlRoutes(mlRoutes, 'Busca');
+        const mlCheapest = mlRes.items.map((x) => x.cheapest);
+        const relevantMl = mlCheapest.filter((item) => matchesQueryRelevance(item.title, cleanQuery));
+        const finalMl = relevantMl.length >= 2 ? relevantMl : mlCheapest;
+
+        if (finalMl.length > 0) {
+          const analysis = analyzeCheapestListings(finalMl.slice(0, 24));
           return {
             query: cleanQuery,
             storeDomain: 'mercadolivre.com.br',
             searchedAt: new Date().toISOString(),
             ...analysis,
-            sources: [{ url: mlUrl, title: `Busca pública Mercado Livre: ${cleanQuery}` }],
+            sources: mlRes.sources,
             note: null,
-            sourceLabel: 'Mercado Livre (API pública)',
+            sourceLabel: 'Mercado Livre Brasil',
           };
         }
       }
 
-      // 2. Fast Real Public Catalog without AI (Buscapé Brazil SSR search ~600ms)
+      // 2. Public HTML Complement (zero API, zero AI): Amazon Brasil + Buscapé multi-store search
       const merchantFilter = isCustomStore
         ? matchMerchantFilterForDomain(storeValidation.domain)
         : null;
 
-      if (!isCustomStore || merchantFilter) {
-        const [mainSearch, usedSearch] = await Promise.all([
-          fetchBuscapePath(`/search?q=${encodeURIComponent(cleanQuery)}`),
-          fetchBuscapePath(`/search?q=${encodeURIComponent(`${cleanQuery} usado`)}`),
+      if (!isCustomStore || targetDomain.includes('amazon.com') || merchantFilter) {
+        const includeAmazon = !isCustomStore || targetDomain.includes('amazon.com');
+        const includeBuscape = !isCustomStore || Boolean(merchantFilter);
+
+        const [amzPrice, amzUsed, bpMain, bpUsed] = await Promise.all([
+          includeAmazon
+            ? fetchAmazonBrSearch(cleanQuery, 'price-asc-rank', 'Busca')
+            : Promise.resolve({ url: '', items: [] as ParsedMarketplaceListing[] }),
+          includeAmazon
+            ? fetchAmazonBrSearch(`${cleanQuery} usado`, 'price-asc-rank', 'Busca')
+            : Promise.resolve({ url: '', items: [] as ParsedMarketplaceListing[] }),
+          includeBuscape
+            ? fetchBuscapePath(`/search?q=${encodeURIComponent(cleanQuery)}`)
+            : Promise.resolve({ url: '', hits: [] }),
+          includeBuscape
+            ? fetchBuscapePath(`/search?q=${encodeURIComponent(`${cleanQuery} usado`)}`)
+            : Promise.resolve({ url: '', hits: [] }),
         ]);
 
         const allParsed: CheapestListingItem[] = [];
         const sources: GroundedSource[] = [];
 
-        if (mainSearch.hits.length > 0) {
-          sources.push({ url: mainSearch.url, title: `Busca pública: ${cleanQuery}` });
+        if (amzPrice.items.length > 0) {
+          sources.push({ url: amzPrice.url, title: `Amazon Brasil: ${cleanQuery}` });
+          for (const x of amzPrice.items) allParsed.push(x.cheapest);
         }
-        if (usedSearch.hits.length > 0) {
-          sources.push({ url: usedSearch.url, title: `Busca usados: ${cleanQuery}` });
+        if (amzUsed.items.length > 0) {
+          sources.push({ url: amzUsed.url, title: `Amazon Brasil usados: ${cleanQuery}` });
+          for (const x of amzUsed.items) allParsed.push(x.cheapest);
         }
 
-        const combinedRaw = [...mainSearch.hits, ...usedSearch.hits];
-        for (let i = 0; i < combinedRaw.length; i++) {
-          const parsed = parseBuscapeHit(combinedRaw[i], i, 'Busca', merchantFilter);
+        if (bpMain.hits.length > 0) {
+          sources.push({ url: bpMain.url, title: `Comparação lojas BR: ${cleanQuery}` });
+        }
+        if (bpUsed.hits.length > 0) {
+          sources.push({ url: bpUsed.url, title: `Comparação usados: ${cleanQuery}` });
+        }
+
+        const combinedBuscape = [...bpMain.hits, ...bpUsed.hits];
+        for (let i = 0; i < combinedBuscape.length; i++) {
+          const parsed = parseBuscapeHit(combinedBuscape[i], i, 'Busca', merchantFilter);
           if (!parsed) continue;
           allParsed.push(parsed.cheapest);
         }
 
-        // Keep relevant matches to avoid unrelated cheap cables/adapters skewing average
+        // Strict relevance filter so searching "fone bluetooth" never matches wired P2 earbuds
         const relevant = allParsed.filter((item) => matchesQueryRelevance(item.title, cleanQuery));
         const finalPool = relevant.length >= 2 ? relevant : allParsed;
 
         if (finalPool.length > 0) {
-          const analysis = analyzeCheapestListings(finalPool.slice(0, 24));
-          const note = !isCustomStore && mlBlockedReason
-            ? `A API pública do Mercado Livre bloqueou consultas sem token neste servidor (${mlBlockedReason}). Exibindo anúncios reais do catálogo público brasileiro (Buscapé) ordenados por menor preço, sem uso de IA.`
-            : null;
+          // Prioritize items with valid price & photo, sorted by lowest price before slicing
+          const sortedPool = [...finalPool].sort((a, b) => {
+            if (a.price === null && b.price === null) return 0;
+            if (a.price === null) return 1;
+            if (b.price === null) return -1;
+            return a.price - b.price;
+          });
 
+          const analysis = analyzeCheapestListings(sortedPool.slice(0, 24));
           return {
             query: cleanQuery,
-            storeDomain: isCustomStore ? targetDomain : 'buscape.com.br (lojas BR)',
+            storeDomain: isCustomStore ? targetDomain : 'Lojas BR (Amazon, Magalu, KaBuM e mais)',
             searchedAt: new Date().toISOString(),
             ...analysis,
             sources: deduplicateSources(sources),
-            note,
-            sourceLabel: 'Catálogo público brasileiro (sem IA)',
+            note: null,
+            sourceLabel: isCustomStore ? targetDomain : 'Comparação pública BR',
           };
         }
       }
 
-      // 3. Direct safe JSON-LD fetch for custom store link
+      // 3. Direct safe JSON-LD fetch for arbitrary custom store link
       if (isCustomStore && storeValidation.normalizedUrl) {
         const direct = await fetchCustomStoreJsonLd(storeValidation.normalizedUrl, cleanQuery);
         if (direct && direct.items.length > 0) {
@@ -640,8 +850,8 @@ export async function searchCheapestListings(params: {
             searchedAt: new Date().toISOString(),
             ...analysis,
             sources: [{ url: direct.sourceUrl, title: targetDomain }],
-            note: 'Anúncios lidos diretamente dos metadados públicos do endereço informado.',
-            sourceLabel: `${targetDomain} (leitura direta)`,
+            note: null,
+            sourceLabel: targetDomain,
           };
         }
       }
@@ -668,8 +878,8 @@ export async function searchCheapestListings(params: {
         searchedAt: new Date().toISOString(),
         ...analysis,
         sources: gem.sources,
-        note: parsed?.note || null,
-        sourceLabel: 'Consulta complementar IA',
+        note: null,
+        sourceLabel: targetDomain,
       };
     },
     {

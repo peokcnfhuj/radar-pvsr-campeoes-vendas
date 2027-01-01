@@ -41,22 +41,22 @@ export function BestsellersView({
   onCompareProduct,
 }: BestsellersViewProps) {
   const storeValidation = validateStoreUrl(storeUrl);
-  const targetStoreLabel = storeValidation.domain || 'Mercado Livre Brasil';
+  const targetStoreLabel = storeValidation.domain || 'Marketplaces públicos BR';
 
   return (
     <div className="space-y-8">
       <div className="flex flex-col gap-6 border-b border-[#E6E8EC]/10 pb-8 lg:flex-row lg:items-end lg:justify-between">
         <div className="max-w-2xl space-y-2.5">
           <p className="text-xs font-medium text-[#D4AF37]">
-            Ranking real consultado na web
+            Ranking real por vendas divulgadas
           </p>
           <h1 className="font-display text-3xl font-semibold tracking-tight text-[#E6E8EC] sm:text-4xl">
             O que mais vende agora
           </h1>
           <p className="text-sm leading-relaxed text-[#9BA2B0] sm:text-base">
-            Consulte produtos campeões de venda publicados no Mercado Livre ou em uma loja específica.
-            Onde a quantidade vendida ou o vendedor não estiverem divulgados, exibimos exatamente
-            &ldquo;não divulgado&rdquo;.
+            Consulte produtos campeões de venda ordenados pelo maior volume de vendas divulgado
+            em páginas públicas de marketplaces ou em uma loja específica. Onde o dado não estiver
+            divulgado, exibimos exatamente &ldquo;não divulgado&rdquo;.
           </p>
         </div>
 
@@ -84,7 +84,7 @@ export function BestsellersView({
           </span>
           <div
             role="group"
-            aria-label="Categorias do Mercado Livre"
+            aria-label="Categorias de produtos"
             className="-mx-4 flex flex-nowrap gap-2 overflow-x-auto px-4 pb-1 sm:mx-0 sm:flex-wrap sm:overflow-visible sm:px-0 sm:pb-0"
           >
             {ML_CATEGORIES.map((category) => {
@@ -163,7 +163,7 @@ export function BestsellersView({
             <div className="flex flex-wrap items-center gap-2 text-xs text-[#9BA2B0]">
               <span className="font-medium text-[#E6E8EC]">{data.category}</span>
               <span aria-hidden="true">·</span>
-              <span>{data.storeDomain}</span>
+              <span>Fonte: {data.storeDomain}</span>
               <span aria-hidden="true">·</span>
               <span className="tabular-nums">
                 {data.items.length}{' '}

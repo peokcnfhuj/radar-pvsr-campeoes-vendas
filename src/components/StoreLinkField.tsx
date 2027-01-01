@@ -53,7 +53,7 @@ export function StoreLinkField({
               onEnter();
             }
           }}
-          placeholder="Colar link da loja (ex.: https://www.amazon.com.br) — vazio usa Mercado Livre"
+          placeholder="Colar link da loja (ex.: https://www.amazon.com.br) — vazio busca nos marketplaces"
           aria-invalid={hasValue && !validation.valid}
           aria-describedby={hasValue && !validation.valid ? `${id}-error` : undefined}
           className={`w-full rounded-lg border bg-[#0E1014] py-2.5 pl-10 pr-10 text-sm text-[#E6E8EC] placeholder:text-[#6C7382] transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#D4AF37] disabled:opacity-60 ${
@@ -69,7 +69,7 @@ export function StoreLinkField({
             type="button"
             disabled={disabled}
             onClick={() => onChange('')}
-            aria-label="Limpar link da loja e voltar para o Mercado Livre"
+            aria-label="Limpar link da loja e voltar para busca geral"
             className="absolute right-2 flex h-7 w-7 items-center justify-center rounded-md text-[#9BA2B0] transition-colors hover:bg-[#1B1F27] hover:text-[#E6E8EC] focus-visible:outline-2 focus-visible:outline-[#D4AF37] cursor-pointer"
           >
             <X className="h-3.5 w-3.5" aria-hidden="true" />

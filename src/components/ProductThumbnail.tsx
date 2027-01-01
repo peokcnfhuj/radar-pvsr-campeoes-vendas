@@ -12,7 +12,12 @@ function resolveDisplayImageSrc(rawSrc: string | null): string | null {
   try {
     const parsed = new URL(rawSrc);
     const host = parsed.hostname.toLowerCase();
-    if (host === 'image.zst.com.br' || host === 'http2.mlstatic.com') {
+    if (
+      host === 'image.zst.com.br' ||
+      host === 'm.media-amazon.com' ||
+      host === 'images-na.ssl-images-amazon.com' ||
+      /^[a-z0-9-]+\.mlstatic\.com$/.test(host)
+    ) {
       return `/api/image?url=${encodeURIComponent(rawSrc)}`;
     }
     return rawSrc;

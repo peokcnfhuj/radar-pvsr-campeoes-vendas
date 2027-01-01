@@ -12,11 +12,15 @@ import {
   normalizeCacheKey,
   normalizeCheapestItem,
   normalizeCondition,
+  parseAmazonBrSearchHtml,
   parseBrlPrice,
   parseBuscapeHit,
   parseJsonLdProductsFromHtml,
-  parseMercadoLibreApiItem,
+  parseMercadoLibreProductMetaHtml,
+  parseMercadoLibrePublicHtml,
+  parseSoldCountValue,
   sanitizeExternalUrl,
+  toMercadoLibreSlug,
   validateStoreUrl,
 } from './radarLogic';
 import { SearchCache } from '../server/searchCache';
@@ -185,27 +189,94 @@ test('extractJsonPayload extracts JSON from fenced markdown blocks', () => {
   assert.deepEqual(payload, { items: [1, 2, 3] });
 });
 
-test('parseMercadoLibreApiItem maps real ML search fields and uses não divulgado when absent', () => {
-  const parsed = parseMercadoLibreApiItem(
-    {
-      id: 'MLB12345',
-      title: 'Fone JBL Tune 520BT',
-      price: 219.9,
-      thumbnail: 'http://http2.mlstatic.com/D_12345-I.jpg',
-      permalink: 'https://produto.mercadolivre.com.br/MLB-12345-fone-jbl',
-      condition: 'new',
-      shipping: { free_shipping: true },
-      seller: { nickname: 'LOJA_AUDIO' },
-    },
-    0,
-    'Eletrônicos e Áudio',
+test('parseSoldCountValue parses Brazilian disclosed sales strings accurately', () => {
+  assert.equal(parseSoldCountValue('+10 mil vendidos'), 10000);
+  assert.equal(parseSoldCountValue('Mais de 5\u00a0mil compras no mês passado'), 5000);
+  assert.equal(parseSoldCountValue('+500 vendidos'), 500);
+  assert.equal(parseSoldCountValue('1.250 vendidos'), 1250);
+  assert.equal(parseSoldCountValue('Mais de 400 compras no mês passado'), 400);
+  assert.equal(parseSoldCountValue(NOT_DISCLOSED), 0);
+  assert.equal(parseSoldCountValue(null), 0);
+  assert.equal(toMercadoLibreSlug('Fone Bluetooth 5.3'), 'fone-bluetooth-5-3');
+});
+
+test('parseMercadoLibrePublicHtml extracts poly-cards without API and ignores challenge HTML', () => {
+  const challengeHtml = '<html><body>account-verification suspicious-traffic</body></html>';
+  assert.deepEqual(parseMercadoLibrePublicHtml(challengeHtml, 'Eletrônicos'), []);
+
+  const mlHtml = `
+    <html><body>
+      <ul>
+        <li class="ui-search-layout__item">
+          <div class="poly-card">
+            <img src="https://http2.mlstatic.com/D_NQ_NP_999111-MLB.webp" />
+            <a class="poly-component__title" href="https://produto.mercadolivre.com.br/MLB-999111-fone-jbl#tracking=1">Fone JBL Tune 520BT Original</a>
+            <span class="poly-component__seller">Por JBL Oficial</span>
+            <div class="poly-price__current">
+              <span class="andes-money-amount__fraction">219</span>
+              <span class="andes-money-amount__cents">90</span>
+            </div>
+            <span>Novo | +10 mil vendidos</span>
+            <span>Frete grátis</span>
+          </div>
+        </li>
+      </ul>
+    </body></html>
+  `;
+  const parsed = parseMercadoLibrePublicHtml(mlHtml, 'Eletrônicos e Áudio');
+  assert.equal(parsed.length, 1);
+  assert.equal(parsed[0].soldCount, 10000);
+  assert.equal(parsed[0].bestseller.soldText, '+10 mil vendidos');
+  assert.equal(parsed[0].bestseller.price, 219.9);
+  assert.equal(parsed[0].bestseller.seller, 'JBL Oficial');
+  assert.equal(parsed[0].bestseller.imageUrl, 'https://http2.mlstatic.com/D_NQ_NP_999111-MLB.webp');
+  assert.equal(parsed[0].bestseller.url, 'https://produto.mercadolivre.com.br/MLB-999111-fone-jbl');
+  assert.equal(parsed[0].cheapest.shippingText, 'Frete grátis');
+  assert.equal(parsed[0].cheapest.condition, 'novo');
+
+  const productHtml = `<html><head>
+    <meta property="og:title" content="Air Fryer Mondial 4L - R$ 279,90" />
+    <meta property="og:image" content="https://http2.mlstatic.com/D_NQ_NP_777888-MLB.webp" />
+    <meta itemprop="price" content="279.90" />
+  </head><body><span>Novo | +5 mil vendidos</span><span>Frete grátis</span></body></html>`;
+  const single = parseMercadoLibreProductMetaHtml(
+    productHtml,
+    'https://produto.mercadolivre.com.br/MLB-777888-air-fryer',
+    'Casa e Cozinha',
   );
-  assert.ok(parsed);
-  assert.equal(parsed.cheapest.price, 219.9);
-  assert.equal(parsed.cheapest.condition, 'novo');
-  assert.equal(parsed.cheapest.shippingText, 'Frete grátis');
-  assert.equal(parsed.cheapest.imageUrl, 'https://http2.mlstatic.com/D_12345-I.jpg');
-  assert.equal(parsed.bestseller.soldText, NOT_DISCLOSED);
+  assert.ok(single);
+  assert.equal(single.bestseller.title, 'Air Fryer Mondial 4L');
+  assert.equal(single.bestseller.price, 279.9);
+  assert.equal(single.soldCount, 5000);
+  assert.equal(single.bestseller.soldText, '+5 mil vendidos');
+  assert.equal(single.cheapest.shippingText, 'Frete grátis');
+  assert.equal(single.cheapest.condition, 'novo');
+});
+
+test('parseAmazonBrSearchHtml extracts disclosed sales, photo, price, and skips sponsored items', () => {
+  const pad = ' '.repeat(1000);
+  const html = `<html><body>${pad}
+    <div data-component-type="s-search-result">
+      <span>Patrocinado</span>
+      <a href="/dp/B0SPONSOR1"><h2><span>Anúncio Patrocinado</span></h2></a>
+      <span class="a-price"><span class="a-offscreen">R$ 50,00</span></span>
+    </div>
+    <div data-component-type="s-search-result">
+      <img class="s-image" src="https://m.media-amazon.com/images/I/61TNh5cVcsL._AC_UL320_.jpg" alt="JBL Tune 530BT" />
+      <a href="/JBL-Tune/dp/B0GM1LSHQF/ref=sr_1_1"><h2><span>JBL Tune 530BT Fone Bluetooth</span></h2></a>
+      <span class="a-price"><span class="a-offscreen">R$&nbsp;196,00</span></span>
+      <span>Mais de 5&nbsp;mil compras no mês passado</span>
+      <span>Frete GRÁTIS</span>
+    </div>
+  </body></html>`;
+  const parsed = parseAmazonBrSearchHtml(html, 'Eletrônicos e Áudio');
+  assert.equal(parsed.length, 1);
+  assert.equal(parsed[0].soldCount, 5000);
+  assert.equal(parsed[0].bestseller.price, 196);
+  assert.equal(parsed[0].bestseller.soldText, 'Mais de 5 mil compras no mês passado');
+  assert.equal(parsed[0].bestseller.url, 'https://www.amazon.com.br/dp/B0GM1LSHQF');
+  assert.equal(parsed[0].cheapest.shippingText, 'Frete grátis');
+  assert.equal(matchesQueryRelevance('Fone de Ouvido Estéreo com Fio P2', 'fone bluetooth'), false);
 });
 
 test('parseBuscapeHit extracts real price, photo, merchant filter, and used detection', () => {

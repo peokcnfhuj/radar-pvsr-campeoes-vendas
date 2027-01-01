@@ -4,7 +4,7 @@ import type {
   ConditionGroupSummary,
   GroundedSource,
   ItemCondition,
-} from '../types/radar.js';
+} from '../types/radar';
 
 export const NOT_DISCLOSED = 'não divulgado';
 
@@ -650,81 +650,385 @@ export function matchMerchantFilterForDomain(domain: string | null): string | nu
   return null;
 }
 
-export interface MlApiSearchResult {
-  id?: string;
-  title?: string;
-  price?: number;
-  thumbnail?: string;
-  permalink?: string;
-  condition?: string;
-  sold_quantity?: number;
-  shipping?: {
-    free_shipping?: boolean;
-  };
-  seller?: {
-    nickname?: string;
-  };
-  official_store_name?: string;
+export function decodeHtmlEntities(input: string): string {
+  return input
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&#160;/gi, ' ')
+    .replace(/&amp;/gi, '&')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;/gi, "'")
+    .replace(/&apos;/gi, "'")
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&#x([0-9a-f]+);/gi, (_m, hex: string) => {
+      const code = Number.parseInt(hex, 16);
+      return Number.isFinite(code) ? String.fromCharCode(code) : '';
+    })
+    .replace(/&#(\d+);/g, (_m, dec: string) => {
+      const code = Number.parseInt(dec, 10);
+      return Number.isFinite(code) ? String.fromCharCode(code) : '';
+    })
+    .replace(/\u00a0/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
 }
 
-export function parseMercadoLibreApiItem(
-  raw: MlApiSearchResult,
-  index: number,
-  categoryLabel: string,
-): { bestseller: BestsellerItem; cheapest: CheapestListingItem } | null {
-  const url = sanitizeExternalUrl(raw.permalink);
-  const title = typeof raw.title === 'string' ? raw.title.trim().replace(/\s+/g, ' ') : '';
-  if (!url || title.length < 3) return null;
+export function parseSoldCountValue(soldText: string | null | undefined): number {
+  if (!soldText || typeof soldText !== 'string') return 0;
+  const normalized = soldText
+    .replace(/\u00a0/g, ' ')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .trim();
 
-  const price = parseBrlPrice(raw.price);
+  if (!normalized || normalized.includes('nao divulgado')) return 0;
+
+  // Match patterns like "Mais de 10 mil compras", "+5 mil vendidos", "+500 vendidos", "1.250 vendidos"
+  const milMatch = normalized.match(/(\d+(?:[.,]\d+)?)\s*mil\b/);
+  if (milMatch) {
+    const num = Number(milMatch[1].replace(',', '.'));
+    if (Number.isFinite(num) && num > 0) {
+      return Math.round(num * 1000);
+    }
+  }
+
+  const plainMatch = normalized.match(/(\d{1,3}(?:\.\d{3})+|\d+)/);
+  if (plainMatch) {
+    const num = Number(plainMatch[1].replace(/\./g, ''));
+    if (Number.isFinite(num) && num > 0) {
+      return Math.round(num);
+    }
+  }
+
+  return 0;
+}
+
+export function toMercadoLibreSlug(text: string): string {
+  return text
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '');
+}
+
+export function isMercadoLibreChallengeHtml(html: string): boolean {
+  if (!html || html.length < 200) return true;
+  return (
+    html.includes('account-verification') ||
+    html.includes('suspicious-traffic') ||
+    html.includes('Hubo un error accediendo') ||
+    (html.includes('captcha') && !html.includes('poly-card') && !html.includes('ui-search-result'))
+  );
+}
+
+export interface ParsedMarketplaceListing {
+  bestseller: BestsellerItem;
+  cheapest: CheapestListingItem;
+  soldCount: number;
+}
+
+/**
+ * Parses public Mercado Livre HTML pages (lista.mercadolivre.com.br / mais-vendidos)
+ * directly from poly-cards / ui-search-result markup without calling any API.
+ */
+export function parseMercadoLibrePublicHtml(
+  html: string,
+  categoryLabel: string,
+  forcedCondition?: ItemCondition,
+): ParsedMarketplaceListing[] {
+  if (isMercadoLibreChallengeHtml(html)) return [];
+
+  const results: ParsedMarketplaceListing[] = [];
+  const seenUrls = new Set<string>();
+
+  // Split by poly-card or ui-search-layout__item blocks
+  const cardBlocks = html.split(/(?=<li[^>]*class="[^"]*(?:ui-search-layout__item|promotion-item)[^"]*"|<div[^>]*class="[^"]*poly-card[^"]*")/i).slice(1);
+
+  for (let i = 0; i < cardBlocks.length; i++) {
+    const block = cardBlocks[i].slice(0, 12_000);
+
+    // Extract direct Mercado Livre product URL
+    const hrefMatch =
+      block.match(/href="(https:\/\/(?:produto|www)\.mercadolivre\.com\.br\/[^"]+)"/i) ||
+      block.match(/href="(https:\/\/click1\.mercadolivre\.com\.br\/[^"]+)"/i);
+    const url = sanitizeExternalUrl(hrefMatch?.[1]);
+    if (!url) continue;
+    const cleanUrl = url.split('#')[0];
+    if (seenUrls.has(cleanUrl.toLowerCase())) continue;
+
+    // Extract title
+    const titleMatch =
+      block.match(/class="[^"]*(?:poly-component__title|ui-search-item__title|promotion-item__title)[^"]*"[^>]*>([\s\S]*?)<\/(?:a|h2|p|span)>/i) ||
+      block.match(/title="([^"]{6,200})"/i);
+    const rawTitle = titleMatch?.[1]?.replace(/<[^>]+>/g, ' ') ?? '';
+    const title = decodeHtmlEntities(rawTitle);
+    if (title.length < 3) continue;
+
+    // Extract price (fraction + optional cents inside current price container)
+    const priceSection =
+      block.match(/poly-price__current[\s\S]{0,600}/i)?.[0] ||
+      block.match(/ui-search-price__second-line[\s\S]{0,600}/i)?.[0] ||
+      block;
+    const fracMatch = priceSection.match(/andes-money-amount__fraction[^>]*>([\d.]+)</i);
+    const centsMatch = priceSection.match(/andes-money-amount__cents[^>]*>(\d{1,2})</i);
+    let price: number | null = null;
+    if (fracMatch?.[1]) {
+      const priceStr = centsMatch?.[1] ? `${fracMatch[1]},${centsMatch[1]}` : fracMatch[1];
+      price = parseBrlPrice(priceStr);
+    }
+
+    // Extract real mlstatic photo
+    const imgMatch =
+      block.match(/(?:data-src|src)="(https:\/\/[^"]*mlstatic\.com\/[^"]+\.(?:webp|jpg|jpeg|png)[^"]*)"/i);
+    const imageUrl = sanitizeImageUrl(imgMatch?.[1] ?? null);
+
+    // Extract disclosed sold quantity if present in card (e.g., "+10 mil vendidos", "+500 vendidos")
+    const soldMatch = block.match(/(\+?\s*\d+(?:[.,]\d+)?\s*(?:mil\s+)?vendid[oa]s?)/i);
+    const soldText = soldMatch?.[1] ? decodeHtmlEntities(soldMatch[1]) : NOT_DISCLOSED;
+    const soldCount = parseSoldCountValue(soldText);
+
+    // Extract shipping if disclosed
+    const shippingText = /frete\s*gr[áa]tis/i.test(block) ? 'Frete grátis' : NOT_DISCLOSED;
+
+    // Extract seller if disclosed ("Por ...")
+    const sellerMatch = block.match(/poly-component__seller[^>]*>([^<]{2,80})</i);
+    const rawSeller = sellerMatch?.[1] ? decodeHtmlEntities(sellerMatch[1]).replace(/^Por\s+/i, '') : null;
+    const seller = normalizeDisclosedText(rawSeller);
+
+    // Condition: forced filter, explicit text, or title inference
+    let condition: ItemCondition = forcedCondition ?? 'nao_divulgado';
+    if (!forcedCondition) {
+      if (/\b(?:usado|usada|recondicionado|seminovo)\b/i.test(block.replace(/<[^>]+>/g, ' '))) {
+        condition = 'usado';
+      } else if (/\bnovo\b/i.test(block.replace(/<[^>]+>/g, ' '))) {
+        condition = 'novo';
+      } else {
+        condition = inferConditionFromRetailTitle(title);
+      }
+    }
+
+    seenUrls.add(cleanUrl.toLowerCase());
+    const idKey = `${i}-${Math.abs(hashString(cleanUrl)).toString(36)}`;
+    const priceText = formatBrl(price);
+
+    results.push({
+      soldCount,
+      bestseller: {
+        id: `ml-bs-${idKey}`,
+        title,
+        category: categoryLabel,
+        price,
+        priceText,
+        soldText,
+        seller,
+        imageUrl,
+        url: cleanUrl,
+        storeName: 'Mercado Livre',
+        rankLabel: null,
+      },
+      cheapest: {
+        id: `ml-ch-${idKey}`,
+        title,
+        price,
+        priceText,
+        shippingText,
+        condition,
+        conditionLabel: conditionToLabel(condition),
+        seller,
+        imageUrl,
+        url: cleanUrl,
+        storeName: 'Mercado Livre',
+      },
+    });
+  }
+
+  return results;
+}
+
+/**
+ * Parses an individual public Mercado Livre product page (produto.mercadolivre.com.br / /p/MLB...)
+ * using og:title, og:image, and visible HTML price/vendidos/shipping without any API.
+ */
+export function parseMercadoLibreProductMetaHtml(
+  html: string,
+  pageUrl: string,
+  categoryLabel: string,
+): ParsedMarketplaceListing | null {
+  if (isMercadoLibreChallengeHtml(html)) return null;
+  const cleanUrl = sanitizeExternalUrl(pageUrl)?.split('#')[0];
+  if (!cleanUrl) return null;
+
+  const ogTitle =
+    html.match(/<meta[^>]+property=["']og:title["'][^>]+content=["']([^"']{3,220})["']/i)?.[1] ||
+    html.match(/<meta[^>]+content=["']([^"']{3,220})["'][^>]+property=["']og:title["']/i)?.[1] ||
+    html.match(/<h1[^>]*>([\s\S]*?)<\/h1>/i)?.[1]?.replace(/<[^>]+>/g, ' ') ||
+    '';
+  const title = decodeHtmlEntities(ogTitle).replace(/\s*[-|]\s*R\$\s*[\d.,]+.*$/i, '').trim();
+  if (title.length < 3) return null;
+
+  const ogImage =
+    html.match(/<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)["']/i)?.[1] ||
+    html.match(/<meta[^>]+content=["']([^"']+)["'][^>]+property=["']og:image["']/i)?.[1] ||
+    null;
+  const imageUrl = sanitizeImageUrl(ogImage);
+
+  const metaPrice =
+    html.match(/itemprop=["']price["'][^>]+content=["']([\d.,]+)["']/i)?.[1] ||
+    html.match(/"price"\s*:\s*([\d.]+)/i)?.[1] ||
+    html.match(/andes-money-amount__fraction[^>]*>([\d.]+)</i)?.[1] ||
+    null;
+  const price = parseBrlPrice(metaPrice);
+
+  const soldMatch = html.match(/(\+?\s*\d+(?:[.,]\d+)?\s*(?:mil\s+)?vendid[oa]s?)/i);
+  const soldText = soldMatch?.[1] ? decodeHtmlEntities(soldMatch[1]) : NOT_DISCLOSED;
+  const soldCount = parseSoldCountValue(soldText);
+
+  const shippingText = /frete\s*gr[áa]tis/i.test(html) ? 'Frete grátis' : NOT_DISCLOSED;
+  const condition: ItemCondition = /\bUsado\s*\|/i.test(html)
+    ? 'usado'
+    : /\bNovo\s*\|/i.test(html)
+      ? 'novo'
+      : inferConditionFromRetailTitle(title);
+
+  const idKey = Math.abs(hashString(cleanUrl)).toString(36);
   const priceText = formatBrl(price);
 
-  let rawThumb = typeof raw.thumbnail === 'string' ? raw.thumbnail.trim() : null;
-  if (rawThumb && rawThumb.startsWith('http://')) {
-    rawThumb = rawThumb.replace(/^http:\/\//, 'https://');
-  }
-  const imageUrl = sanitizeImageUrl(rawThumb);
-
-  const soldText =
-    typeof raw.sold_quantity === 'number' && Number.isFinite(raw.sold_quantity) && raw.sold_quantity > 0
-      ? `${raw.sold_quantity.toLocaleString('pt-BR')} vendidos`
-      : NOT_DISCLOSED;
-
-  const shippingText =
-    raw.shipping?.free_shipping === true ? 'Frete grátis' : NOT_DISCLOSED;
-
-  const seller = normalizeDisclosedText(raw.official_store_name || raw.seller?.nickname);
-  const condition = normalizeCondition(raw.condition);
-  const idBase = raw.id ? String(raw.id).replace(/[^a-zA-Z0-9_-]/g, '') : `${index}-${Math.abs(hashString(url)).toString(36)}`;
-
   return {
+    soldCount,
     bestseller: {
-      id: `ml-bs-${idBase}`,
+      id: `ml-item-bs-${idKey}`,
       title,
       category: categoryLabel,
       price,
       priceText,
       soldText,
-      seller,
+      seller: NOT_DISCLOSED,
       imageUrl,
-      url,
+      url: cleanUrl,
       storeName: 'Mercado Livre',
-      rankLabel: index < 10 ? `#${index + 1} no ranking` : null,
+      rankLabel: null,
     },
     cheapest: {
-      id: `ml-ch-${idBase}`,
+      id: `ml-item-ch-${idKey}`,
       title,
       price,
       priceText,
       shippingText,
       condition,
       conditionLabel: conditionToLabel(condition),
-      seller,
+      seller: NOT_DISCLOSED,
       imageUrl,
-      url,
+      url: cleanUrl,
       storeName: 'Mercado Livre',
     },
   };
+}
+
+/**
+ * Parses public Amazon Brasil search HTML pages (amazon.com.br/s?...) directly
+ * without any API: extracts real title, BRL price, studio photo, direct /dp/ link,
+ * disclosed monthly purchase volume ("Mais de X mil compras no mês passado"),
+ * shipping when disclosed, and condition.
+ */
+export function parseAmazonBrSearchHtml(
+  html: string,
+  categoryLabel: string,
+  forcedCondition?: ItemCondition,
+): ParsedMarketplaceListing[] {
+  if (!html || html.length < 1000) return [];
+
+  const results: ParsedMarketplaceListing[] = [];
+  const seenAsins = new Set<string>();
+  const chunks = html.split(/data-component-type="s-search-result"/i).slice(1);
+
+  for (let i = 0; i < chunks.length; i++) {
+    const chunk = chunks[i].slice(0, 18_000);
+    // Skip sponsored ads if clearly marked as Patrocinado
+    if (/aria-label="Patrocinado"/i.test(chunk) || />Patrocinado<\/span>/i.test(chunk)) {
+      continue;
+    }
+
+    const asinMatch = chunk.match(/\/dp\/([A-Z0-9]{10})/);
+    const asin = asinMatch?.[1];
+    if (!asin || seenAsins.has(asin)) continue;
+
+    const titleMatch =
+      chunk.match(/<h2[^>]*>[\s\S]*?<span[^>]*>([\s\S]*?)<\/span>/i) ||
+      chunk.match(/class="s-image"[^>]*alt="([^"]{6,240})"/i);
+    const rawTitle = titleMatch?.[1]?.replace(/<[^>]+>/g, ' ') ?? '';
+    const title = decodeHtmlEntities(rawTitle);
+    if (title.length < 3) continue;
+
+    // Extract current price from first a-price a-offscreen (ignore struck-through a-text-price)
+    const priceBlockMatch = chunk.match(
+      /class="a-price(?:\s+[^"]*)?"[^>]*>\s*<span class="a-offscreen">([^<]*R\$[^<]*)<\/span>/i,
+    );
+    const fallbackPriceMatch = chunk.match(/<span class="a-offscreen">([^<]*R\$[^<]*)<\/span>/i);
+    const price = parseBrlPrice(priceBlockMatch?.[1] ?? fallbackPriceMatch?.[1] ?? null);
+    if (price === null) continue;
+
+    const imgMatch = chunk.match(
+      /src="(https:\/\/m\.media-amazon\.com\/images\/I\/[^"]+\.(?:jpg|jpeg|png|webp))"/i,
+    );
+    const imageUrl = sanitizeImageUrl(imgMatch?.[1] ?? null);
+
+    const soldMatch = chunk.match(
+      /(Mais de [\d.,]+(?:(?:\s|&nbsp;|&#160;)+mil)?\+?(?:\s|&nbsp;|&#160;)+compras?(?:\s|&nbsp;|&#160;)+no(?:\s|&nbsp;|&#160;)+m[êe]s(?:\s|&nbsp;|&#160;)+passado)/i,
+    );
+    const soldText = soldMatch?.[1] ? decodeHtmlEntities(soldMatch[1]) : NOT_DISCLOSED;
+    const soldCount = parseSoldCountValue(soldText);
+
+    const shippingText = /Frete GR[ÁA]TIS/i.test(chunk)
+      ? 'Frete grátis'
+      : /Entrega GR[ÁA]TIS/i.test(chunk)
+        ? 'Entrega grátis'
+        : NOT_DISCLOSED;
+
+    const visibleSnippet = chunk.slice(0, 6000).replace(/<[^>]+>/g, ' ');
+    const condition: ItemCondition =
+      forcedCondition ??
+      (USED_TITLE_REGEX.test(title) || /\b(?:usado|recondicionado|seminovo)\b/i.test(visibleSnippet)
+        ? 'usado'
+        : 'novo');
+
+    const url = `https://www.amazon.com.br/dp/${asin}`;
+    seenAsins.add(asin);
+    const priceText = formatBrl(price);
+
+    results.push({
+      soldCount,
+      bestseller: {
+        id: `amz-bs-${asin}`,
+        title,
+        category: categoryLabel,
+        price,
+        priceText,
+        soldText,
+        seller: 'Amazon Brasil',
+        imageUrl,
+        url,
+        storeName: 'Amazon Brasil',
+        rankLabel: null,
+      },
+      cheapest: {
+        id: `amz-ch-${asin}`,
+        title,
+        price,
+        priceText,
+        shippingText,
+        condition,
+        conditionLabel: conditionToLabel(condition),
+        seller: 'Amazon Brasil',
+        imageUrl,
+        url,
+        storeName: 'Amazon Brasil',
+      },
+    });
+  }
+
+  return results;
 }
 
 export interface BuscapeHitRaw {
@@ -771,8 +1075,13 @@ export function matchesQueryRelevance(title: string, query: string): boolean {
   if (tokens.length === 0) return true;
   const hay = norm(title);
   const matchedCount = tokens.filter((t) => hay.includes(t)).length;
-  // Require at least half of significant query tokens (rounded up, min 1)
-  const required = Math.max(1, Math.ceil(tokens.length * 0.5));
+
+  // For short queries (1-2 key terms like "fone bluetooth"), require ALL key terms
+  // so wired earbuds never pollute a bluetooth query.
+  if (tokens.length <= 2) {
+    return matchedCount === tokens.length;
+  }
+  const required = Math.ceil(tokens.length * 0.65);
   return matchedCount >= required;
 }
 

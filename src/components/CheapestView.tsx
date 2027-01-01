@@ -245,7 +245,7 @@ export function CheapestView({
   const [conditionFilter, setConditionFilter] = useState<ConditionFilter>('all');
 
   const storeValidation = validateStoreUrl(storeUrl);
-  const targetStoreLabel = storeValidation.domain || 'Mercado Livre Brasil';
+  const targetStoreLabel = storeValidation.domain || 'Marketplaces públicos BR';
 
   function handleSubmit(e: FormEvent) {
     e.preventDefault();
@@ -291,7 +291,7 @@ export function CheapestView({
           Achar o anúncio mais barato
         </h1>
         <p className="text-sm leading-relaxed text-[#9BA2B0] sm:text-base">
-          Pesquise qualquer produto no Mercado Livre ou cole o link de uma loja específica.
+          Pesquise qualquer produto nos marketplaces públicos ou cole o link de uma loja específica.
           Comparamos apenas anúncios reais encontrados, separamos novos de usados e calculamos a
           economia frente à média real.
         </p>
@@ -450,7 +450,7 @@ export function CheapestView({
               </h2>
               <p className="mx-auto mt-2 max-w-lg text-sm text-[#9BA2B0]">
                 Não encontramos anúncios públicos com link verificável em {data.storeDomain}. Tente
-                um nome mais simples ou limpe o link da loja para pesquisar no Mercado Livre.
+                um nome mais simples ou limpe o link da loja para pesquisar nos marketplaces disponíveis.
               </p>
             </div>
           ) : (
