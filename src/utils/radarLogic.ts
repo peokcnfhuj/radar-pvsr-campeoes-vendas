@@ -170,8 +170,12 @@ export function sanitizeImageUrl(rawUrl: unknown): string | null {
   const safe = sanitizeExternalUrl(rawUrl);
   if (!safe) return null;
   const lower = safe.toLowerCase();
-  // Reject obvious non-image search/redirect placeholders or SVG data
-  if (lower.includes('vertexaisearch.cloud.google.com') || lower.includes('googleusercontent.com/grounding')) {
+  // Reject obvious non-image search/redirect placeholders or broken-SSL legacy thumb hosts
+  if (
+    lower.includes('vertexaisearch.cloud.google.com') ||
+    lower.includes('googleusercontent.com/grounding') ||
+    lower.includes('://i.zst.com.br/')
+  ) {
     return null;
   }
   return safe;
@@ -612,3 +616,357 @@ export function deduplicateSources(sources: GroundedSource[]): GroundedSource[] 
   }
   return Array.from(map.values());
 }
+
+export function normalizeCacheKey(
+  kind: 'bestsellers' | 'cheapest',
+  term: string,
+  storeDomain: string,
+): string {
+  const normTerm = term
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .trim()
+    .replace(/\s+/g, ' ');
+  const normDomain = storeDomain.toLowerCase().trim().replace(/^www\./, '');
+  return `${kind}::${normDomain}::${normTerm}`;
+}
+
+export function matchMerchantFilterForDomain(domain: string | null): string | null {
+  if (!domain) return null;
+  const host = domain.toLowerCase().replace(/^www\./, '');
+  if (host.includes('amazon.com')) return 'amazon';
+  if (host.includes('magazineluiza.com') || host.includes('magalu.com')) return 'magazine luiza';
+  if (host.includes('kabum.com')) return 'kabum';
+  if (host.includes('americanas.com')) return 'americanas';
+  if (host.includes('fastshop.com')) return 'fast shop';
+  if (host.includes('casasbahia.com')) return 'casas bahia';
+  if (host.includes('pontofrio.com') || host.includes('ponto.com')) return 'ponto';
+  if (host.includes('extra.com.br')) return 'extra';
+  if (host.includes('webcontinental.com')) return 'webcontinental';
+  if (host.includes('electrolux.com')) return 'electrolux';
+  if (host.includes('carrefour.com')) return 'carrefour';
+  if (host.includes('mercadolivre.com') || host.includes('mercadolibre.com')) return 'mercado livre';
+  return null;
+}
+
+export interface MlApiSearchResult {
+  id?: string;
+  title?: string;
+  price?: number;
+  thumbnail?: string;
+  permalink?: string;
+  condition?: string;
+  sold_quantity?: number;
+  shipping?: {
+    free_shipping?: boolean;
+  };
+  seller?: {
+    nickname?: string;
+  };
+  official_store_name?: string;
+}
+
+export function parseMercadoLibreApiItem(
+  raw: MlApiSearchResult,
+  index: number,
+  categoryLabel: string,
+): { bestseller: BestsellerItem; cheapest: CheapestListingItem } | null {
+  const url = sanitizeExternalUrl(raw.permalink);
+  const title = typeof raw.title === 'string' ? raw.title.trim().replace(/\s+/g, ' ') : '';
+  if (!url || title.length < 3) return null;
+
+  const price = parseBrlPrice(raw.price);
+  const priceText = formatBrl(price);
+
+  let rawThumb = typeof raw.thumbnail === 'string' ? raw.thumbnail.trim() : null;
+  if (rawThumb && rawThumb.startsWith('http://')) {
+    rawThumb = rawThumb.replace(/^http:\/\//, 'https://');
+  }
+  const imageUrl = sanitizeImageUrl(rawThumb);
+
+  const soldText =
+    typeof raw.sold_quantity === 'number' && Number.isFinite(raw.sold_quantity) && raw.sold_quantity > 0
+      ? `${raw.sold_quantity.toLocaleString('pt-BR')} vendidos`
+      : NOT_DISCLOSED;
+
+  const shippingText =
+    raw.shipping?.free_shipping === true ? 'Frete grátis' : NOT_DISCLOSED;
+
+  const seller = normalizeDisclosedText(raw.official_store_name || raw.seller?.nickname);
+  const condition = normalizeCondition(raw.condition);
+  const idBase = raw.id ? String(raw.id).replace(/[^a-zA-Z0-9_-]/g, '') : `${index}-${Math.abs(hashString(url)).toString(36)}`;
+
+  return {
+    bestseller: {
+      id: `ml-bs-${idBase}`,
+      title,
+      category: categoryLabel,
+      price,
+      priceText,
+      soldText,
+      seller,
+      imageUrl,
+      url,
+      storeName: 'Mercado Livre',
+      rankLabel: index < 10 ? `#${index + 1} no ranking` : null,
+    },
+    cheapest: {
+      id: `ml-ch-${idBase}`,
+      title,
+      price,
+      priceText,
+      shippingText,
+      condition,
+      conditionLabel: conditionToLabel(condition),
+      seller,
+      imageUrl,
+      url,
+      storeName: 'Mercado Livre',
+    },
+  };
+}
+
+export interface BuscapeHitRaw {
+  objectId?: string;
+  name?: string;
+  shortName?: string;
+  price?: number;
+  image?: string;
+  url?: string;
+  position?: number;
+  popularityScore?: number;
+  categoryName?: string;
+  merchantName?: string;
+  bestOffer?: {
+    id?: string;
+    merchantName?: string;
+  };
+  merchants?: Array<{
+    name?: string;
+  }>;
+}
+
+const USED_TITLE_REGEX = /\b(usado|usada|seminovo|seminova|semi-novo|semi-nova|recondicionado|recondicionada|vitrine|refurbished)\b/i;
+
+export function inferConditionFromRetailTitle(title: string): ItemCondition {
+  if (USED_TITLE_REGEX.test(title)) {
+    return 'usado';
+  }
+  return 'novo';
+}
+
+export function matchesQueryRelevance(title: string, query: string): boolean {
+  const norm = (s: string) =>
+    s
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .toLowerCase();
+
+  const stopWords = new Set(['de', 'da', 'do', 'dos', 'das', 'para', 'com', 'sem', 'em', 'na', 'no', 'e', 'a', 'o', 'usado', 'novo']);
+  const tokens = norm(query)
+    .split(/[^a-z0-9]+/)
+    .filter((t) => t.length >= 2 && !stopWords.has(t));
+
+  if (tokens.length === 0) return true;
+  const hay = norm(title);
+  const matchedCount = tokens.filter((t) => hay.includes(t)).length;
+  // Require at least half of significant query tokens (rounded up, min 1)
+  const required = Math.max(1, Math.ceil(tokens.length * 0.5));
+  return matchedCount >= required;
+}
+
+export function parseBuscapeHit(
+  raw: BuscapeHitRaw,
+  index: number,
+  defaultCategory: string,
+  merchantFilter: string | null = null,
+): { bestseller: BestsellerItem; cheapest: CheapestListingItem; popularityScore: number } | null {
+  const title = typeof raw.name === 'string'
+    ? raw.name.trim().replace(/\s+/g, ' ')
+    : typeof raw.shortName === 'string'
+      ? raw.shortName.trim().replace(/\s+/g, ' ')
+      : '';
+  if (title.length < 3) return null;
+
+  const price = parseBrlPrice(raw.price);
+  if (price === null) return null;
+
+  const rawPath = typeof raw.url === 'string' ? raw.url.trim() : '';
+  if (!rawPath) return null;
+  const fullUrl = rawPath.startsWith('http')
+    ? rawPath
+    : `https://www.buscape.com.br${rawPath.startsWith('/') ? '' : '/'}${rawPath}`;
+  const url = sanitizeExternalUrl(fullUrl);
+  if (!url) return null;
+
+  const merchantNames: string[] = [];
+  if (typeof raw.bestOffer?.merchantName === 'string' && raw.bestOffer.merchantName.trim()) {
+    merchantNames.push(raw.bestOffer.merchantName.trim());
+  }
+  if (typeof raw.merchantName === 'string' && raw.merchantName.trim()) {
+    merchantNames.push(raw.merchantName.trim());
+  }
+  for (const m of raw.merchants ?? []) {
+    if (typeof m?.name === 'string' && m.name.trim()) {
+      merchantNames.push(m.name.trim());
+    }
+  }
+
+  if (merchantFilter) {
+    const matchedMerchant = merchantNames.find((name) =>
+      name.toLowerCase().includes(merchantFilter.toLowerCase()),
+    );
+    if (!matchedMerchant) return null;
+  }
+
+  const primaryMerchant = merchantNames[0] || NOT_DISCLOSED;
+  const storeName = primaryMerchant !== NOT_DISCLOSED ? primaryMerchant : 'Buscapé';
+  const imageUrl = sanitizeImageUrl(raw.image);
+  const condition = inferConditionFromRetailTitle(title);
+  const priceText = formatBrl(price);
+  const idKey = raw.objectId
+    ? String(raw.objectId).replace(/[^a-zA-Z0-9_-]/g, '')
+    : `${index}-${Math.abs(hashString(url)).toString(36)}`;
+  const popularityScore =
+    typeof raw.popularityScore === 'number' && Number.isFinite(raw.popularityScore)
+      ? raw.popularityScore
+      : 0;
+
+  return {
+    popularityScore,
+    bestseller: {
+      id: `bp-bs-${idKey}`,
+      title,
+      category:
+        typeof raw.categoryName === 'string' && raw.categoryName.trim()
+          ? raw.categoryName.trim()
+          : defaultCategory,
+      price,
+      priceText,
+      soldText: NOT_DISCLOSED,
+      seller: primaryMerchant,
+      imageUrl,
+      url,
+      storeName,
+      rankLabel:
+        typeof raw.position === 'number' && raw.position > 0 && raw.position <= 20
+          ? `#${raw.position} em destaque`
+          : null,
+    },
+    cheapest: {
+      id: `bp-ch-${idKey}`,
+      title,
+      price,
+      priceText,
+      shippingText: NOT_DISCLOSED,
+      condition,
+      conditionLabel: conditionToLabel(condition),
+      seller: primaryMerchant,
+      imageUrl,
+      url,
+      storeName,
+    },
+  };
+}
+
+export function extractBuscapeHitsFromHtml(html: string): BuscapeHitRaw[] {
+  const match = html.match(/<script id="__NEXT_DATA__"[^>]*>([\s\S]*?)<\/script>/);
+  if (!match || !match[1]) return [];
+  try {
+    const parsed = JSON.parse(match[1]) as {
+      props?: {
+        initialReduxState?: {
+          hits?: {
+            hits?: BuscapeHitRaw[];
+          };
+        };
+      };
+    };
+    const hits = parsed?.props?.initialReduxState?.hits?.hits;
+    return Array.isArray(hits) ? hits : [];
+  } catch {
+    return [];
+  }
+}
+
+export function parseJsonLdProductsFromHtml(
+  html: string,
+  baseUrl: string,
+): CheapestListingItem[] {
+  const results: CheapestListingItem[] = [];
+  const scripts = html.matchAll(/<script[^>]*type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi);
+  const storeName = extractDomainLabel(baseUrl, 'Loja');
+
+  const resolveUrl = (raw: unknown): string | null => {
+    if (typeof raw !== 'string' || !raw.trim()) return null;
+    try {
+      const resolved = new URL(raw.trim(), baseUrl).toString();
+      return sanitizeExternalUrl(resolved);
+    } catch {
+      return null;
+    }
+  };
+
+  const visitNode = (node: unknown) => {
+    if (!node || typeof node !== 'object') return;
+    if (Array.isArray(node)) {
+      for (const item of node) visitNode(item);
+      return;
+    }
+    const obj = node as Record<string, unknown>;
+    const typeVal = obj['@type'];
+    const types = Array.isArray(typeVal) ? typeVal.map(String) : typeVal ? [String(typeVal)] : [];
+
+    if (types.includes('Product')) {
+      const title = typeof obj.name === 'string' ? obj.name.trim().replace(/\s+/g, ' ') : '';
+      const offersRaw = Array.isArray(obj.offers) ? obj.offers[0] : obj.offers;
+      const offer = offersRaw && typeof offersRaw === 'object' ? (offersRaw as Record<string, unknown>) : null;
+      const price = parseBrlPrice(offer?.price ?? offer?.lowPrice);
+      const url = resolveUrl(offer?.url ?? obj.url) ?? sanitizeExternalUrl(baseUrl);
+      const rawImg = Array.isArray(obj.image) ? obj.image[0] : obj.image;
+      const imgStr = typeof rawImg === 'string' ? rawImg : (rawImg && typeof rawImg === 'object' ? (rawImg as Record<string, unknown>).url : null);
+      const imageUrl = sanitizeImageUrl(typeof imgStr === 'string' ? imgStr : null);
+      const condStr = typeof offer?.itemCondition === 'string' ? offer.itemCondition : '';
+      const condition: ItemCondition = condStr.toLowerCase().includes('used')
+        ? 'usado'
+        : condStr.toLowerCase().includes('new')
+          ? 'novo'
+          : inferConditionFromRetailTitle(title);
+
+      if (title.length >= 3 && url) {
+        results.push({
+          id: `ld-${results.length}-${Math.abs(hashString(url + title)).toString(36)}`,
+          title,
+          price,
+          priceText: formatBrl(price),
+          shippingText: NOT_DISCLOSED,
+          condition,
+          conditionLabel: conditionToLabel(condition),
+          seller: storeName,
+          imageUrl,
+          url,
+          storeName,
+        });
+      }
+      return;
+    }
+
+    if (obj['@graph']) visitNode(obj['@graph']);
+    if (obj.itemListElement) visitNode(obj.itemListElement);
+    if (obj.item) visitNode(obj.item);
+    if (obj.mainEntity) visitNode(obj.mainEntity);
+  };
+
+  for (const match of scripts) {
+    try {
+      const json = JSON.parse(match[1]);
+      visitNode(json);
+    } catch {
+      // ignore malformed JSON-LD blocks
+    }
+  }
+
+  return results;
+}
+

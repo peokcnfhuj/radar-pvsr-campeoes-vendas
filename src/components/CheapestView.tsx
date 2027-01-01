@@ -1,5 +1,5 @@
 import { type FormEvent, useState } from 'react';
-import { AlertCircle, ArrowDownRight, ExternalLink, Search } from 'lucide-react';
+import { AlertCircle, ArrowDownRight, ExternalLink, RefreshCw, Search } from 'lucide-react';
 import {
   QUICK_SEARCH_SUGGESTIONS,
   type CheapestListingItem,
@@ -393,17 +393,29 @@ export function CheapestView({
           role="alert"
           className="rounded-xl border border-red-400/30 bg-[#0E1014] p-6"
         >
-          <div className="flex items-start gap-3">
-            <AlertCircle
-              className="mt-0.5 h-5 w-5 shrink-0 text-red-400"
-              aria-hidden="true"
-            />
-            <div className="space-y-1">
-              <h2 className="text-sm font-semibold text-[#E6E8EC]">
-                Erro ao pesquisar anúncios
-              </h2>
-              <p className="text-sm text-[#9BA2B0]">{error}</p>
+          <div className="flex flex-col gap-4 sm:flex-row sm:items-start sm:justify-between">
+            <div className="flex items-start gap-3">
+              <AlertCircle
+                className="mt-0.5 h-5 w-5 shrink-0 text-red-400"
+                aria-hidden="true"
+              />
+              <div className="space-y-1">
+                <h2 className="text-sm font-semibold text-[#E6E8EC]">
+                  Erro ao pesquisar anúncios
+                </h2>
+                <p className="text-sm text-[#9BA2B0]">{error}</p>
+              </div>
             </div>
+            {query.trim().length >= 2 && (
+              <button
+                type="button"
+                onClick={() => onSearch(query.trim())}
+                className="inline-flex min-h-[40px] items-center justify-center gap-2 rounded-lg border border-[#E6E8EC]/15 bg-[#14171D] px-4 py-2 text-xs font-medium text-[#E6E8EC] transition-colors hover:border-[#D4AF37]/50 hover:text-[#E8C96A] whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+                Tentar novamente
+              </button>
+            )}
           </div>
         </div>
       )}
@@ -460,6 +472,14 @@ export function CheapestView({
                           ·
                         </span>
                         <span className="text-[#9BA2B0]">{data.storeDomain}</span>
+                        {data.fromCache && (
+                          <>
+                            <span className="text-[#6C7382]" aria-hidden="true">
+                              ·
+                            </span>
+                            <span className="text-[#D4AF37]">Cache</span>
+                          </>
+                        )}
                       </div>
                       <h2 className="text-lg font-semibold text-[#E6E8EC] sm:text-xl">
                         {spotlightGroup.cheapestItem.title}

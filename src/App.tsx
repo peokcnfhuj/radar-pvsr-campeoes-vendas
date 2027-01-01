@@ -8,11 +8,23 @@ import {
   type BestsellersResponse,
   type CheapestSearchResponse,
 } from './types/radar';
-import { validateStoreUrl } from './utils/radarLogic';
+import { normalizeCacheKey, validateStoreUrl } from './utils/radarLogic';
+
+const CLIENT_CACHE_TTL_MS = 10 * 60 * 1000;
+const CLIENT_TIMEOUT_MS = 12_000;
+
+interface ClientCacheRecord<T> {
+  data: T;
+  expiresAt: number;
+}
 
 export default function App() {
   const [activeTab, setActiveTab] = useState<AppTab>('bestsellers');
   const [storeUrl, setStoreUrl] = useState('');
+
+  // Client-side memory cache so repeated queries answer in < 50ms
+  const bestsellersCacheRef = useRef<Map<string, ClientCacheRecord<BestsellersResponse>>>(new Map());
+  const cheapestCacheRef = useRef<Map<string, ClientCacheRecord<CheapestSearchResponse>>>(new Map());
 
   // Bestsellers state
   const [selectedCategoryId, setSelectedCategoryId] = useState<string>(ML_CATEGORIES[0].id);
@@ -29,16 +41,34 @@ export default function App() {
   const cheapestAbortRef = useRef<AbortController | null>(null);
 
   const loadBestsellers = useCallback(
-    async (categoryId: string, customStoreUrl: string) => {
+    async (categoryId: string, customStoreUrl: string, forceRefresh = false) => {
       const validation = validateStoreUrl(customStoreUrl);
       if (!validation.valid) {
         setBestsellersError(validation.error || 'Link de loja inválido.');
         return;
       }
 
+      const targetDomain = validation.domain || 'mercadolivre.com.br';
+      const cacheKey = normalizeCacheKey('bestsellers', categoryId, targetDomain);
+
+      if (!forceRefresh) {
+        const hit = bestsellersCacheRef.current.get(cacheKey);
+        if (hit && Date.now() < hit.expiresAt) {
+          setBestsellersError(null);
+          setBestsellersLoading(false);
+          setBestsellersData({ ...hit.data, fromCache: true });
+          return;
+        }
+      }
+
       bestsellersAbortRef.current?.abort();
       const controller = new AbortController();
       bestsellersAbortRef.current = controller;
+      let timedOut = false;
+      const timeoutId = window.setTimeout(() => {
+        timedOut = true;
+        controller.abort();
+      }, CLIENT_TIMEOUT_MS);
 
       setBestsellersLoading(true);
       setBestsellersError(null);
@@ -50,6 +80,7 @@ export default function App() {
           body: JSON.stringify({
             categoryId,
             storeUrl: validation.normalizedUrl || '',
+            forceRefresh,
           }),
           signal: controller.signal,
         });
@@ -63,9 +94,21 @@ export default function App() {
           );
         }
 
-        setBestsellersData(json as BestsellersResponse);
+        const payload = json as BestsellersResponse;
+        if (payload.items.length > 0) {
+          bestsellersCacheRef.current.set(cacheKey, {
+            data: payload,
+            expiresAt: Date.now() + CLIENT_CACHE_TTL_MS,
+          });
+        }
+        setBestsellersData(payload);
       } catch (err: unknown) {
         if (err instanceof DOMException && err.name === 'AbortError') {
+          if (timedOut) {
+            setBestsellersError(
+              'A busca ultrapassou o limite de 12 segundos. Clique em tentar novamente.',
+            );
+          }
           return;
         }
         setBestsellersError(
@@ -74,6 +117,7 @@ export default function App() {
             : 'Falha de conexão ao consultar os campeões de vendas.',
         );
       } finally {
+        window.clearTimeout(timeoutId);
         if (bestsellersAbortRef.current === controller) {
           setBestsellersLoading(false);
         }
@@ -83,16 +127,35 @@ export default function App() {
   );
 
   const runCheapestSearch = useCallback(
-    async (queryText: string, customStoreUrl: string) => {
+    async (queryText: string, customStoreUrl: string, forceRefresh = false) => {
       const validation = validateStoreUrl(customStoreUrl);
       if (!validation.valid) {
         setCheapestError(validation.error || 'Link de loja inválido.');
         return;
       }
 
+      const trimmedQuery = queryText.trim();
+      const targetDomain = validation.domain || 'mercadolivre.com.br';
+      const cacheKey = normalizeCacheKey('cheapest', trimmedQuery, targetDomain);
+
+      if (!forceRefresh) {
+        const hit = cheapestCacheRef.current.get(cacheKey);
+        if (hit && Date.now() < hit.expiresAt) {
+          setCheapestError(null);
+          setCheapestLoading(false);
+          setCheapestData({ ...hit.data, fromCache: true });
+          return;
+        }
+      }
+
       cheapestAbortRef.current?.abort();
       const controller = new AbortController();
       cheapestAbortRef.current = controller;
+      let timedOut = false;
+      const timeoutId = window.setTimeout(() => {
+        timedOut = true;
+        controller.abort();
+      }, CLIENT_TIMEOUT_MS);
 
       setCheapestLoading(true);
       setCheapestError(null);
@@ -102,8 +165,9 @@ export default function App() {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
-            query: queryText.trim(),
+            query: trimmedQuery,
             storeUrl: validation.normalizedUrl || '',
+            forceRefresh,
           }),
           signal: controller.signal,
         });
@@ -117,9 +181,21 @@ export default function App() {
           );
         }
 
-        setCheapestData(json as CheapestSearchResponse);
+        const payload = json as CheapestSearchResponse;
+        if (payload.totalCount > 0) {
+          cheapestCacheRef.current.set(cacheKey, {
+            data: payload,
+            expiresAt: Date.now() + CLIENT_CACHE_TTL_MS,
+          });
+        }
+        setCheapestData(payload);
       } catch (err: unknown) {
         if (err instanceof DOMException && err.name === 'AbortError') {
+          if (timedOut) {
+            setCheapestError(
+              'A busca ultrapassou o limite de 12 segundos. Tente novamente em instantes.',
+            );
+          }
           return;
         }
         setCheapestError(
@@ -128,6 +204,7 @@ export default function App() {
             : 'Falha de conexão ao buscar anúncios do produto.',
         );
       } finally {
+        window.clearTimeout(timeoutId);
         if (cheapestAbortRef.current === controller) {
           setCheapestLoading(false);
         }
@@ -281,7 +358,7 @@ export default function App() {
             loading={bestsellersLoading}
             error={bestsellersError}
             data={bestsellersData}
-            onRefresh={() => void loadBestsellers(selectedCategoryId, storeUrl)}
+            onRefresh={() => void loadBestsellers(selectedCategoryId, storeUrl, true)}
             onCancel={() => {
               bestsellersAbortRef.current?.abort();
               setBestsellersLoading(false);

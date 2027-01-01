@@ -172,6 +172,9 @@ export function BestsellersView({
             </div>
             <span className="text-xs text-[#6C7382] tabular-nums">
               Consulta: {new Date(data.searchedAt).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' })}
+              {data.fromCache && (
+                <span className="text-[#D4AF37]"> · Cache</span>
+              )}
             </span>
           </div>
 

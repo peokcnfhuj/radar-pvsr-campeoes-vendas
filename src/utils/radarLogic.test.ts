@@ -5,13 +5,21 @@ import {
   analyzeCheapestListings,
   extractJsonPayload,
   formatBrl,
+  inferConditionFromRetailTitle,
+  matchMerchantFilterForDomain,
+  matchesQueryRelevance,
   normalizeBestsellerItem,
+  normalizeCacheKey,
   normalizeCheapestItem,
   normalizeCondition,
   parseBrlPrice,
+  parseBuscapeHit,
+  parseJsonLdProductsFromHtml,
+  parseMercadoLibreApiItem,
   sanitizeExternalUrl,
   validateStoreUrl,
 } from './radarLogic';
+import { SearchCache } from '../server/searchCache';
 
 test('validateStoreUrl accepts public store URLs and normalizes domain', () => {
   const empty = validateStoreUrl('');
@@ -166,7 +174,6 @@ test('analyzeCheapestListings separates Novos and Usados and calculates honest s
   assert.equal(analysis.groups.usado.savingsPercent, 10);
   assert.equal(analysis.groups.usado.items[1].seller, NOT_DISCLOSED);
 
-  // Overall cheapest prioritizes Novo group's own average rather than mixing Usado
   assert.equal(analysis.overallCheapest?.price, 300);
   assert.equal(analysis.overallCheapestSavingsAmount, 50);
 });
@@ -177,3 +184,107 @@ test('extractJsonPayload extracts JSON from fenced markdown blocks', () => {
   );
   assert.deepEqual(payload, { items: [1, 2, 3] });
 });
+
+test('parseMercadoLibreApiItem maps real ML search fields and uses não divulgado when absent', () => {
+  const parsed = parseMercadoLibreApiItem(
+    {
+      id: 'MLB12345',
+      title: 'Fone JBL Tune 520BT',
+      price: 219.9,
+      thumbnail: 'http://http2.mlstatic.com/D_12345-I.jpg',
+      permalink: 'https://produto.mercadolivre.com.br/MLB-12345-fone-jbl',
+      condition: 'new',
+      shipping: { free_shipping: true },
+      seller: { nickname: 'LOJA_AUDIO' },
+    },
+    0,
+    'Eletrônicos e Áudio',
+  );
+  assert.ok(parsed);
+  assert.equal(parsed.cheapest.price, 219.9);
+  assert.equal(parsed.cheapest.condition, 'novo');
+  assert.equal(parsed.cheapest.shippingText, 'Frete grátis');
+  assert.equal(parsed.cheapest.imageUrl, 'https://http2.mlstatic.com/D_12345-I.jpg');
+  assert.equal(parsed.bestseller.soldText, NOT_DISCLOSED);
+});
+
+test('parseBuscapeHit extracts real price, photo, merchant filter, and used detection', () => {
+  const used = parseBuscapeHit(
+    {
+      objectId: 'product99',
+      name: 'iPhone 15 128GB Seminovo Vitrine',
+      price: 3499.9,
+      image: 'https://image.zst.com.br/iphone15.jpg',
+      url: '/celular/iphone-15-usado',
+      position: 2,
+      popularityScore: 5000,
+      bestOffer: { merchantName: 'Amazon' },
+    },
+    0,
+    'Celulares e Acessórios',
+    'amazon',
+  );
+  assert.ok(used);
+  assert.equal(used.cheapest.condition, 'usado');
+  assert.equal(used.cheapest.shippingText, NOT_DISCLOSED);
+  assert.equal(used.bestseller.soldText, NOT_DISCLOSED);
+  assert.equal(used.cheapest.url, 'https://www.buscape.com.br/celular/iphone-15-usado');
+
+  // Filtered out when merchant does not match
+  const filteredOut = parseBuscapeHit(
+    {
+      name: 'Fone Bluetooth',
+      price: 99,
+      url: '/fone/x',
+      bestOffer: { merchantName: 'KaBuM!' },
+    },
+    1,
+    'Eletrônicos',
+    'amazon',
+  );
+  assert.equal(filteredOut, null);
+  assert.equal(inferConditionFromRetailTitle('Fone Bluetooth JBL Novo'), 'novo');
+  assert.equal(matchMerchantFilterForDomain('www.amazon.com.br'), 'amazon');
+  assert.equal(matchesQueryRelevance('Fone de Ouvido Bluetooth JBL 520BT', 'fone bluetooth'), true);
+  assert.equal(matchesQueryRelevance('Cabo Carregador USB-C 2m', 'fone bluetooth'), false);
+});
+
+test('parseJsonLdProductsFromHtml extracts valid Product schema from store HTML', () => {
+  const html = `<html><head><script type="application/ld+json">
+    {"@type":"Product","name":"Cafeteira Expresso 220V","image":"https://loja.com.br/img.jpg","offers":{"@type":"Offer","price":"499.90","url":"/cafeteira"}}
+  </script></head></html>`;
+  const items = parseJsonLdProductsFromHtml(html, 'https://loja.com.br/busca');
+  assert.equal(items.length, 1);
+  assert.equal(items[0].price, 499.9);
+  assert.equal(items[0].url, 'https://loja.com.br/cafeteira');
+  assert.equal(items[0].shippingText, NOT_DISCLOSED);
+});
+
+test('SearchCache caches results and deduplicates concurrent in-flight requests', async () => {
+  const cache = new SearchCache<{ n: number }>(60_000, 10);
+  const key = normalizeCacheKey('cheapest', '  Fone   Blúetooth ', 'www.mercadolivre.com.br');
+  assert.equal(key, 'cheapest::mercadolivre.com.br::fone bluetooth');
+
+  let calls = 0;
+  const fetcher = async () => {
+    calls += 1;
+    await new Promise((r) => setTimeout(r, 25));
+    return { n: calls };
+  };
+
+  // Concurrent identical requests must execute fetcher only once
+  const [r1, r2] = await Promise.all([
+    cache.getOrFetch(key, fetcher),
+    cache.getOrFetch(key, fetcher),
+  ]);
+  assert.equal(calls, 1);
+  assert.equal(r1.value.n, 1);
+  assert.equal(r2.value.n, 1);
+
+  // Subsequent request hits cache immediately without calling fetcher
+  const r3 = await cache.getOrFetch(key, fetcher);
+  assert.equal(calls, 1);
+  assert.equal(r3.fromCache, true);
+  assert.equal(r3.value.n, 1);
+});
+

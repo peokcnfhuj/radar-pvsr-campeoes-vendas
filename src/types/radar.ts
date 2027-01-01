@@ -28,6 +28,8 @@ export interface BestsellersResponse {
   items: BestsellerItem[];
   sources: GroundedSource[];
   note: string | null;
+  fromCache?: boolean;
+  sourceLabel?: string;
 }
 
 export interface CheapestListingItem {
@@ -71,6 +73,8 @@ export interface CheapestSearchResponse {
   overallAveragePrice: number | null;
   sources: GroundedSource[];
   note: string | null;
+  fromCache?: boolean;
+  sourceLabel?: string;
 }
 
 export interface CategoryOption {

@@ -1,10 +1,24 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { ImageOff } from 'lucide-react';
 
 interface ProductThumbnailProps {
   src: string | null;
   alt: string;
   highlightGold?: boolean;
+}
+
+function resolveDisplayImageSrc(rawSrc: string | null): string | null {
+  if (!rawSrc) return null;
+  try {
+    const parsed = new URL(rawSrc);
+    const host = parsed.hostname.toLowerCase();
+    if (host === 'image.zst.com.br' || host === 'http2.mlstatic.com') {
+      return `/api/image?url=${encodeURIComponent(rawSrc)}`;
+    }
+    return rawSrc;
+  } catch {
+    return null;
+  }
 }
 
 export function ProductThumbnail({
@@ -14,7 +28,12 @@ export function ProductThumbnail({
 }: ProductThumbnailProps) {
   const [failed, setFailed] = useState(false);
 
-  const showImage = Boolean(src) && !failed;
+  useEffect(() => {
+    setFailed(false);
+  }, [src]);
+
+  const resolvedSrc = resolveDisplayImageSrc(src);
+  const showImage = Boolean(resolvedSrc) && !failed;
 
   return (
     <div
@@ -24,15 +43,17 @@ export function ProductThumbnail({
           : 'border-[#E6E8EC]/8 bg-[#101218]'
       }`}
     >
-      {showImage && src ? (
-        <img
-          src={src}
-          alt={alt}
-          loading="lazy"
-          referrerPolicy="no-referrer"
-          onError={() => setFailed(true)}
-          className="h-full w-full object-contain bg-[#12151C] p-3 transition-transform duration-200 group-hover:scale-[1.02]"
-        />
+      {showImage && resolvedSrc ? (
+        <div className="flex h-full w-full items-center justify-center bg-[#F6F7F9] p-3">
+          <img
+            src={resolvedSrc}
+            alt={alt}
+            loading="lazy"
+            referrerPolicy="no-referrer"
+            onError={() => setFailed(true)}
+            className="h-full w-full object-contain transition-transform duration-200 group-hover:scale-[1.03]"
+          />
+        </div>
       ) : (
         <div className="flex h-full w-full flex-col items-center justify-center gap-2 px-4 text-center">
           <ImageOff className="h-5 w-5 text-[#6C7382]" aria-hidden="true" />

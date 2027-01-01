@@ -7,7 +7,7 @@ import {
   ServiceError,
   fetchBestsellers,
   searchCheapestListings,
-} from './src/server/radarService';
+} from './src/server/radarService.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -20,8 +20,70 @@ async function startServer() {
   app.disable('x-powered-by');
   app.use(express.json({ limit: '32kb' }));
 
+  const ALLOWED_IMAGE_HOSTS = new Set([
+    'image.zst.com.br',
+    'http2.mlstatic.com',
+  ]);
+
   app.get('/api/health', (_req, res) => {
     res.json({ status: 'ok', service: 'radar-pvsr' });
+  });
+
+  app.get('/api/image', async (req, res) => {
+    const rawUrl = typeof req.query.url === 'string' ? req.query.url.trim() : '';
+    if (!rawUrl || rawUrl.length > 600) {
+      res.status(400).end();
+      return;
+    }
+
+    let parsed: URL;
+    try {
+      parsed = new URL(rawUrl);
+    } catch {
+      res.status(400).end();
+      return;
+    }
+
+    if (
+      parsed.protocol !== 'https:' ||
+      parsed.username ||
+      parsed.password ||
+      !ALLOWED_IMAGE_HOSTS.has(parsed.hostname.toLowerCase())
+    ) {
+      res.status(403).end();
+      return;
+    }
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 4000);
+    try {
+      const upstream = await fetch(parsed.toString(), {
+        signal: controller.signal,
+        redirect: 'manual',
+        headers: { Accept: 'image/*' },
+      });
+
+      const contentType = upstream.headers.get('content-type') || '';
+      if (!upstream.ok || !contentType.startsWith('image/')) {
+        res.status(404).end();
+        return;
+      }
+
+      const buf = Buffer.from(await upstream.arrayBuffer());
+      if (buf.byteLength === 0 || buf.byteLength > 1_000_000) {
+        res.status(413).end();
+        return;
+      }
+
+      res.setHeader('Content-Type', contentType.split(';')[0]);
+      res.setHeader('Cache-Control', 'public, max-age=86400');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.send(buf);
+    } catch {
+      res.status(504).end();
+    } finally {
+      clearTimeout(timer);
+    }
   });
 
   app.post('/api/bestsellers', async (req, res) => {
@@ -30,8 +92,9 @@ async function startServer() {
         typeof req.body?.categoryId === 'string' ? req.body.categoryId.slice(0, 60) : undefined;
       const storeUrl =
         typeof req.body?.storeUrl === 'string' ? req.body.storeUrl.slice(0, 500) : undefined;
+      const forceRefresh = req.body?.forceRefresh === true;
 
-      const data = await fetchBestsellers({ categoryId, storeUrl });
+      const data = await fetchBestsellers({ categoryId, storeUrl, forceRefresh });
       res.json(data);
     } catch (err) {
       if (err instanceof ServiceError) {
@@ -50,8 +113,9 @@ async function startServer() {
       const query = typeof req.body?.query === 'string' ? req.body.query : '';
       const storeUrl =
         typeof req.body?.storeUrl === 'string' ? req.body.storeUrl.slice(0, 500) : undefined;
+      const forceRefresh = req.body?.forceRefresh === true;
 
-      const data = await searchCheapestListings({ query, storeUrl });
+      const data = await searchCheapestListings({ query, storeUrl, forceRefresh });
       res.json(data);
     } catch (err) {
       if (err instanceof ServiceError) {
